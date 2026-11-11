@@ -38,3 +38,21 @@ reconnect if Hunt Stats restarts. No previous kills are replayed to new clients.
 The listener belongs to Hunt Stats, so OBS sources do not compete for port 4080.
 This replaces the old outgoing HTTP `/kill` requests. Updating both applications
 is required. Tracking and local statistics still work without connected sources.
+
+## Diagnostics
+
+The application starts a fresh UTF-8 `hunt_stats.log` beside its `.exe` at every
+launch, regardless of the working directory. The application directory
+must be writable. The log records Steam libraries, candidate and selected
+`Game.log` paths, the selection source (Steam or `settings.json`), initial mission
+state, new log data, recognized events, statistics, `stats.txt` writes, audio,
+WebSocket connections and broadcasts, startup/shutdown, and errors with stacks.
+A heartbeat records reader progress and counters every minute, even when
+`Game.log` does not change.
+
+For zero statistics, run the application, play a match, and copy `hunt_stats.log`
+before restarting. Existing kills and deaths are not replayed on startup.
+
+If automatic Steam discovery fails, `settings.json` is checked beside the
+executable and then in the working directory every five seconds. Its `hunt_path`
+must point to the game directory.

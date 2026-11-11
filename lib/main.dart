@@ -1,10 +1,11 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:ui' show AppExitResponse;
+import 'dart:ui' show AppExitResponse, PlatformDispatcher;
 
 import 'package:animated_flip_counter/animated_flip_counter.dart';
 import 'package:flutter/material.dart';
 import 'package:gap/gap.dart';
+import 'package:hunt_stats/app_logger.dart';
 import 'package:hunt_stats/extensions.dart';
 import 'package:hunt_stats/generated/assets.dart';
 import 'package:hunt_stats/hunt_bundle.dart';
@@ -21,32 +22,69 @@ import 'package:tray_manager/tray_manager.dart' as tray;
 tray.TrayIcon? _trayIcon;
 AppLifecycleListener? _eventsLifecycle;
 
-void main(List<String> args) async {
+void main(List<String> args) {
+  final log = AppLogger.instance;
+  log.startSession(args);
+  runZonedGuarded(() => _startApplication(args), (error, stackTrace) {
+    log.error('Application', 'Unhandled asynchronous error', error, stackTrace);
+  });
+}
+
+Future<void> _startApplication(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
+  final log = AppLogger.instance;
+  log.info('Application', 'Flutter binding initialized');
+  FlutterError.onError = (details) {
+    log.error(
+      'Flutter',
+      details.context?.toString() ?? 'Framework error',
+      details.exception,
+      details.stack ?? StackTrace.current,
+    );
+    FlutterError.presentError(details);
+  };
+  PlatformDispatcher.instance.onError = (error, stackTrace) {
+    log.error('Application', 'Unhandled platform error', error, stackTrace);
+    return true;
+  };
 
   final events = HuntEventsServer();
   try {
     await events.start();
-  } on SocketException catch (error) {
-    debugPrint('Hunt event server could not start: $error');
+  } on SocketException catch (error, stackTrace) {
+    log.error(
+      'WebSocket',
+      'Hunt event server could not start',
+      error,
+      stackTrace,
+    );
   }
-  _eventsLifecycle?.dispose();
-  _eventsLifecycle = AppLifecycleListener(
-    onExitRequested: () async {
-      await events.close();
-      return AppExitResponse.exit;
-    },
-    onDetach: () => unawaited(events.close()),
-  );
-
   final tracker = TrackerEngine(
     updateInterval: const Duration(seconds: 1),
     events: events,
-  )..startTracking();
+  );
+  unawaited(tracker.startTracking());
+  _eventsLifecycle?.dispose();
+  _eventsLifecycle = AppLifecycleListener(
+    onExitRequested: () async {
+      log.info('Application', 'Application exit requested');
+      tracker.stopTracking();
+      await events.close();
+      log.info('Application', 'Session ended');
+      return AppExitResponse.exit;
+    },
+    onDetach: () {
+      log.info('Application', 'Application detached');
+      tracker.stopTracking();
+      unawaited(events.close());
+    },
+  );
 
   runApp(MyApp(engine: tracker));
+  log.info('Application', 'Application widget started');
 
   doWhenWindowReady(() {
+    log.info('Window', 'Window ready');
     final window = appWindow;
 
     const initialSize = Size(368, 56);
@@ -54,8 +92,10 @@ void main(List<String> args) async {
     window.size = initialSize;
     window.alignment = Alignment.center;
     if (args.contains('-silent')) {
+      log.info('Window', 'Silent startup; hiding window');
       window.hide();
     } else {
+      log.info('Window', 'Showing window');
       window.show();
     }
 

@@ -3,11 +3,19 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hunt_stats/app_logger.dart';
 import 'package:hunt_stats/hunt_events_server.dart';
 
 void main() {
+  late Directory logDirectory;
+  late AppLogger logger;
+  setUp(() {
+    logDirectory = Directory.systemTemp.createTempSync('hunt_events_test_');
+    logger = AppLogger(file: File('${logDirectory.path}/hunt_stats.log'));
+  });
+  tearDown(() => logDirectory.deleteSync(recursive: true));
   test('one listener broadcasts each live kill to every source', () async {
-    final server = HuntEventsServer(requestedPort: 0);
+    final server = HuntEventsServer(requestedPort: 0, logger: logger);
     await server.start();
     final sockets = <WebSocket>[];
     addTearDown(() async {
@@ -52,7 +60,7 @@ void main() {
   test(
     'tracking without clients does not queue old kills for a new source',
     () async {
-      final server = HuntEventsServer(requestedPort: 0);
+      final server = HuntEventsServer(requestedPort: 0, logger: logger);
       await server.start();
       server.publishKill(
         text: 'old',
@@ -81,7 +89,7 @@ void main() {
   );
 
   test('closing the publisher releases its port', () async {
-    final server = HuntEventsServer(requestedPort: 0);
+    final server = HuntEventsServer(requestedPort: 0, logger: logger);
     await server.start();
     final port = server.port!;
     await server.close();

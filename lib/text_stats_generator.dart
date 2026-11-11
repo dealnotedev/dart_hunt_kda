@@ -1,6 +1,6 @@
 import 'dart:io';
 
-import 'package:flutter/foundation.dart';
+import 'package:hunt_stats/app_logger.dart';
 import 'package:hunt_stats/hunt_bundle.dart';
 
 class TextStatsGenerator {
@@ -9,14 +9,23 @@ class TextStatsGenerator {
 
   TextStatsGenerator({required this.tableWidth, required this.style});
 
-  Future<void> write({required HuntBundle bundle, required File file}) {
-    final String table = _generateTableContent(bundle);
-
-    if (kDebugMode) {
-      print(table);
+  Future<void> write({required HuntBundle bundle, required File file}) async {
+    final log = AppLogger.instance;
+    try {
+      final String table = _generateTableContent(bundle);
+      await file.writeAsString(_withPadding(table, padding: 1));
+      log.info(
+        'StatsFile',
+        'Written ${file.absolute.path}; matches=${bundle.matches}; kills=${bundle.totalKills}; deaths=${bundle.totalDeaths}',
+      );
+    } catch (error, stackTrace) {
+      log.error(
+        'StatsFile',
+        'Cannot write ${file.absolute.path}',
+        error,
+        stackTrace,
+      );
     }
-
-    return file.writeAsString(_withPadding(table, padding: 1));
   }
 
   static String _withPadding(String table, {required int padding}) {
@@ -24,8 +33,11 @@ class TextStatsGenerator {
     return table.split('\n').map((e) => '$space$e$space').join('\n');
   }
 
-  static String _formatDouble(double value,
-      {int precision = 2, bool plusIfPositive = false}) {
+  static String _formatDouble(
+    double value, {
+    int precision = 2,
+    bool plusIfPositive = false,
+  }) {
     if (value.isNaN) {
       return '';
     }
@@ -79,7 +91,9 @@ class TextStatsGenerator {
     String table = '';
 
     table += _generateSimpleLine(
-        start: style.halfCrossLeft, end: style.halfCrossRight);
+      start: style.halfCrossLeft,
+      end: style.halfCrossRight,
+    );
     table += '\n';
 
     final myKdaChanges = bundle.kdaChanges;
@@ -94,18 +108,23 @@ class TextStatsGenerator {
 
     if (bundle.matches > 0) {
       table += _generateValuesText(
-          title: '${_formatMatches(bundle.matches)}, current:',
-          data:
-              '${bundle.currentMatchKills.valueOrHyphen}/${bundle.currentMatchDeaths.valueOrHyphen}');
+        title: '${_formatMatches(bundle.matches)}, current:',
+        data:
+            '${bundle.currentMatchKills.valueOrHyphen}/${bundle.currentMatchDeaths.valueOrHyphen}',
+      );
     } else {
-      table +=
-          _generateValuesText(title: _formatMatches(bundle.matches), data: '');
+      table += _generateValuesText(
+        title: _formatMatches(bundle.matches),
+        data: '',
+      );
     }
 
     table += '\n';
 
     table += _generateSimpleLine(
-        start: style.cornerBottomLeft, end: style.cornerBottomRight);
+      start: style.cornerBottomLeft,
+      end: style.cornerBottomRight,
+    );
 
     return table;
   }
@@ -117,24 +136,26 @@ class TextStatsGenerator {
 
 class TableStyle {
   static const simple = TableStyle(
-      horizontalLine: '-',
-      verticalLine: '|',
-      cornerTopLeft: '◻',
-      corentTopRight: '◻',
-      halfCrossLeft: '◻',
-      halfCrossRight: '◻',
-      cornerBottomLeft: '◻',
-      cornerBottomRight: '◻');
+    horizontalLine: '-',
+    verticalLine: '|',
+    cornerTopLeft: '◻',
+    corentTopRight: '◻',
+    halfCrossLeft: '◻',
+    halfCrossRight: '◻',
+    cornerBottomLeft: '◻',
+    cornerBottomRight: '◻',
+  );
 
   static const bold = TableStyle(
-      horizontalLine: '━',
-      verticalLine: '┃',
-      cornerTopLeft: '┏',
-      corentTopRight: '┓',
-      halfCrossLeft: '┣',
-      halfCrossRight: '┨',
-      cornerBottomLeft: '┗',
-      cornerBottomRight: '┛');
+    horizontalLine: '━',
+    verticalLine: '┃',
+    cornerTopLeft: '┏',
+    corentTopRight: '┓',
+    halfCrossLeft: '┣',
+    halfCrossRight: '┨',
+    cornerBottomLeft: '┗',
+    cornerBottomRight: '┛',
+  );
 
   final String horizontalLine;
   final String verticalLine;
@@ -148,15 +169,16 @@ class TableStyle {
   final String cornerBottomLeft;
   final String cornerBottomRight;
 
-  const TableStyle(
-      {required this.horizontalLine,
-      required this.verticalLine,
-      required this.cornerTopLeft,
-      required this.corentTopRight,
-      required this.halfCrossLeft,
-      required this.halfCrossRight,
-      required this.cornerBottomLeft,
-      required this.cornerBottomRight});
+  const TableStyle({
+    required this.horizontalLine,
+    required this.verticalLine,
+    required this.cornerTopLeft,
+    required this.corentTopRight,
+    required this.halfCrossLeft,
+    required this.halfCrossRight,
+    required this.cornerBottomLeft,
+    required this.cornerBottomRight,
+  });
 }
 
 extension _IntExt on int {

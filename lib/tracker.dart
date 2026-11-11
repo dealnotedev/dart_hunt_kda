@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:hunt_stats/hunt_events_server.dart';
-import 'package:flutter/foundation.dart';
+import 'package:hunt_stats/app_logger.dart';
 import 'package:hunt_stats/generated/assets.dart';
 import 'package:hunt_stats/hunt_bundle.dart';
 import 'package:hunt_stats/hunt_finder.dart';
@@ -16,7 +16,9 @@ class TrackerEngine {
 
   final Duration updateInterval;
 
-  final _huntFinder = HuntFinder();
+  final HuntFinder _huntFinder;
+  final _log = AppLogger.instance;
+  bool _tracking = false;
 
   final bundle = ObservableValue(
     current: HuntBundle(
@@ -42,7 +44,12 @@ class TrackerEngine {
 
   Stream<KillInfo> get kills => _kills.stream;
 
-  TrackerEngine({required this.updateInterval, required this.events}) {
+  TrackerEngine({
+    required this.updateInterval,
+    required this.events,
+    HuntFinder? huntFinder,
+  }) : _huntFinder = huntFinder ?? HuntFinder() {
+    _log.info('Tracker', 'Engine created; polling interval=$updateInterval');
     _gameEventSubject.stream.listen(_handleGameEvent);
     _kills.stream.listen(_sendKillBroadcast);
   }
@@ -50,6 +57,10 @@ class TrackerEngine {
   final HuntEventsServer events;
 
   void _sendKillBroadcast(KillInfo kill) {
+    _log.info(
+      'Broadcast',
+      'Publishing kill over WebSocket; in_match=${kill.inMatch}; in_match_streak=${kill.inMatchStreak}; total_streak=${kill.totalStreak}',
+    );
     final attrs = _createKillAttrs(kill.inMatch);
     events.publishKill(
       text: attrs.text,
@@ -111,7 +122,25 @@ class TrackerEngine {
   Completer<void>? _soundCompleter;
 
   Future<void> _handleGameEvent(_BaseEvent info) async {
+    try {
+      await _applyGameEvent(info);
+    } catch (error, stackTrace) {
+      _log.error(
+        'Events',
+        'Failed to handle ${info.runtimeType}',
+        error,
+        stackTrace,
+      );
+    }
+  }
+
+  Future<void> _applyGameEvent(_BaseEvent info) async {
+    _log.info('Events', 'Handling ${info.runtimeType}');
+    if (info is _HuntFound) {
+      _log.info('Tracker', 'Tracking Game.log: ${info.attributes}');
+    }
     if (info is _MapLoading) {
+      _log.info('Mission', 'Map loading: ${info.levelName}');
       _lastMap = info.levelName;
 
       await _playMapSound(info.levelName);
@@ -137,6 +166,7 @@ class TrackerEngine {
           break;
       }
 
+      _logBundle('Applied ${info.type.name}');
       await _soundCompleter?.future;
 
       switch (info.type) {
@@ -168,24 +198,38 @@ class TrackerEngine {
 
     if (info is _MissionState) {
       final missionActive = info.state == 'MissionStarted';
+      _log.info(
+        'Mission',
+        'Mission state=${info.state}; active=$_missionActive -> $missionActive',
+      );
 
       if (_missionActive != missionActive) {
         _missionActive = missionActive;
 
         if (missionActive) {
           bundle.set(bundle.current.resetMatchData());
+          _logBundle('New match started');
           writeFileStats = true;
         }
       }
     }
 
     if (writeFileStats) {
-      _textGenerator.write(bundle: bundle.current, file: _textStatsFile);
+      await _textGenerator.write(bundle: bundle.current, file: _textStatsFile);
     }
 
     if (info is _MatchFinishReason) {
       bundle.set(bundle.current.addMatchResult(success: info.success));
+      _logBundle('Match finished; success=${info.success}');
     }
+  }
+
+  void _logBundle(String reason) {
+    final current = bundle.current;
+    _log.info(
+      'Statistics',
+      '$reason; matches=${current.matches}; kills=${current.totalKills}; deaths=${current.totalDeaths}; current_match_kills=${current.currentMatchKills}; current_match_deaths=${current.currentMatchDeaths}; kill_streak=${current.killStreak}; history=${current.history}',
+    );
   }
 
   File get _textStatsFile {
@@ -212,12 +256,47 @@ class TrackerEngine {
     }
   }
 
-  void startTracking() async {
-    _textGenerator.write(bundle: bundle.current, file: _textStatsFile);
+  Future<void> startTracking() async {
+    if (_tracking) {
+      _log.warning('Tracker', 'Tracking is already running');
+      return;
+    }
+    _tracking = true;
+    _log.info('Tracker', 'Starting tracking');
+    _logBundle(
+      'Initial statistics; existing kills and deaths are not replayed',
+    );
+    try {
+      await _trackGameLog();
+    } catch (error, stackTrace) {
+      _log.error(
+        'Tracker',
+        'Tracking stopped after an error; statistics will no longer update',
+        error,
+        stackTrace,
+      );
+    } finally {
+      _tracking = false;
+      _log.info('Tracker', 'Tracking stopped');
+    }
+  }
+
+  void stopTracking() {
+    _log.info('Tracker', 'Stop requested');
+    _tracking = false;
+  }
+
+  Future<void> _trackGameLog() async {
+    await _textGenerator.write(bundle: bundle.current, file: _textStatsFile);
 
     final logFile = await _huntFinder.findHuntGameLogFile();
+    if (!_tracking) return;
     _gameEventSubject.add(_HuntFound(logFile.path));
 
+    _log.info(
+      'Reader',
+      'Scanning initial mission state: ${logFile.absolute.path}',
+    );
     final initial = await _findMissionState(logFile);
 
     final initialState = initial.state;
@@ -231,23 +310,57 @@ class TrackerEngine {
     }
 
     var length = await logFile.length();
+    var lastHeartbeat = DateTime.now();
+    var lastChange = lastHeartbeat;
+    _log.info(
+      'Reader',
+      'Watching ${logFile.absolute.path}; initial offset=$length bytes; only new kill/death events are counted',
+    );
 
-    while (true) {
+    while (_tracking) {
       await Future.delayed(updateInterval);
+      if (!_tracking) break;
 
-      final start = DateTime.now().millisecondsSinceEpoch;
+      final start = Stopwatch()..start();
 
       final actualLength = await logFile.length();
+      final now = DateTime.now();
+      if (now.difference(lastHeartbeat) >= const Duration(minutes: 1)) {
+        _log.info(
+          'Reader',
+          'Heartbeat; file=${logFile.absolute.path}; size=$actualLength; offset=$length; seconds_since_change=${now.difference(lastChange).inSeconds}',
+        );
+        _logBundle('Heartbeat');
+        lastHeartbeat = now;
+      }
       if (actualLength == length) {
         continue;
       }
 
       if (actualLength < length) {
+        _log.warning(
+          'Reader',
+          'Game.log truncated or replaced; previous offset=$length; size=$actualLength; reading from start',
+        );
         length = 0;
       }
+      lastChange = now;
+      final startOffset = length;
+      var lines = 0;
+      var readBytes = 0;
+      var statsEvents = 0;
+      var highlightsLines = 0;
+      _log.info(
+        'Reader',
+        'Reading new data; file=${logFile.absolute.path}; offset=$startOffset; size=$actualLength',
+      );
 
       await logFile
           .openRead(length)
+          .map((bytes) {
+            readBytes += bytes.length;
+            return bytes;
+          })
           .transform(const Utf8Decoder(allowMalformed: true))
           .map((s) {
             length += s.length;
@@ -255,77 +368,119 @@ class TrackerEngine {
           })
           .transform(const LineSplitter())
           .forEach((s) {
-            final parts = s.split(' ').map((e) => e.trim()).toList();
-
-            //<22:00:31> [EAC] Client disconnected by server. Cause : GameSessionEnded. Reason: Remote disconnected: PlayerKickManager.
-            //<21:26:24> [EAC] Client disconnected by server. Cause : UserRequested. Reason: Remote disconnected: User requested to leave mission.
-            //<21:41:16> [EAC] Client disconnected by server. Cause : MissionRequested. Reason: Remote disconnected: (null).
-
-            final eacIndex = parts.indexOf('[EAC]');
-            if (eacIndex != -1 &&
-                parts[eacIndex + 1] == 'Client' &&
-                parts[eacIndex + 2] == 'disconnected' &&
-                parts[eacIndex + 3] == 'by' &&
-                parts[eacIndex + 4] == 'server.' &&
-                parts[eacIndex + 5] == 'Cause' &&
-                parts[eacIndex + 6] == ':') {
-              final reason = parts[eacIndex + 7];
-              switch (reason) {
-                case 'GameSessionEnded.':
-                case 'UserRequested.':
-                  _gameEventSubject.add(_MatchFinishReason(success: false));
-                  break;
-
-                case 'MissionRequested.':
-                  _gameEventSubject.add(_MatchFinishReason(success: true));
-                  break;
+            lines++;
+            try {
+              final parts = s.split(' ').map((e) => e.trim()).toList();
+              if (s.contains('Geforce Experience') ||
+                  s.contains('HUNTER_KILLED') ||
+                  s.contains('PLAYER_DOWNED')) {
+                highlightsLines++;
+                _log.info('Highlights', 'Source line: $s');
               }
-            }
 
-            final map = _findMissionMap(parts);
-            if (map != null) {
-              _gameEventSubject.add(_MapLoading(map));
-            }
+              //<22:00:31> [EAC] Client disconnected by server. Cause : GameSessionEnded. Reason: Remote disconnected: PlayerKickManager.
+              //<21:26:24> [EAC] Client disconnected by server. Cause : UserRequested. Reason: Remote disconnected: User requested to leave mission.
+              //<21:41:16> [EAC] Client disconnected by server. Cause : MissionRequested. Reason: Remote disconnected: (null).
 
-            //<21:08:36> [Error] [Geforce Experience] Failed to save video 'PLAYER_DOWNED': NVGSDK_ERR_IPC_FAILED
-            //<21:08:36> [Error] [Geforce Experience] Failed to save video 'HUNTER_KILLED': NVGSDK_ERR_IPC_FAILED
-            //<21:14:11> [Geforce Experience] Saved video 'PLAYER_DOWNED'
-            //<20:46:16> [Geforce Experience] Saved video 'HUNTER_KILLED'
+              final eacIndex = parts.indexOf('[EAC]');
+              if (eacIndex != -1 &&
+                  parts[eacIndex + 1] == 'Client' &&
+                  parts[eacIndex + 2] == 'disconnected' &&
+                  parts[eacIndex + 3] == 'by' &&
+                  parts[eacIndex + 4] == 'server.' &&
+                  parts[eacIndex + 5] == 'Cause' &&
+                  parts[eacIndex + 6] == ':') {
+                final reason = parts[eacIndex + 7];
+                _log.info('Parser', 'Disconnect reason=$reason; source=$s');
+                switch (reason) {
+                  case 'GameSessionEnded.':
+                  case 'UserRequested.':
+                    _gameEventSubject.add(_MatchFinishReason(success: false));
+                    break;
 
-            final savedIndex = parts.indexOf('Saved');
-            final saveIndex = parts.indexOf('save');
-
-            final preVideoIndex = savedIndex != -1 ? savedIndex : saveIndex;
-
-            _StatsType? statsType;
-
-            if (preVideoIndex != -1 && parts[preVideoIndex + 1] == 'video') {
-              final videoType = parts[preVideoIndex + 2].replaceAll(':', '');
-
-              switch (videoType) {
-                case '\'HUNTER_KILLED\'':
-                  statsType = _StatsType.kill;
-                  break;
-
-                case '\'PLAYER_DOWNED\'':
-                  statsType = _StatsType.death;
-                  break;
+                  case 'MissionRequested.':
+                    _gameEventSubject.add(_MatchFinishReason(success: true));
+                    break;
+                }
               }
-            }
 
-            if (statsType != null) {
-              _gameEventSubject.add(_StatsEvent(type: statsType));
-            }
+              final map = _findMissionMap(parts);
+              if (map != null) {
+                _log.info('Parser', 'Map recognized: $map; source=$s');
+                _gameEventSubject.add(_MapLoading(map));
+              }
 
-            final state = _findMissionBag(parts);
-            if (state != null) {
-              _gameEventSubject.add(_MissionState(state: state));
+              //<21:08:36> [Error] [Geforce Experience] Failed to save video 'PLAYER_DOWNED': NVGSDK_ERR_IPC_FAILED
+              //<21:08:36> [Error] [Geforce Experience] Failed to save video 'HUNTER_KILLED': NVGSDK_ERR_IPC_FAILED
+              //<21:14:11> [Geforce Experience] Saved video 'PLAYER_DOWNED'
+              //<20:46:16> [Geforce Experience] Saved video 'HUNTER_KILLED'
+
+              final savedIndex = parts.indexOf('Saved');
+              final saveIndex = parts.indexOf('save');
+
+              final preVideoIndex = savedIndex != -1 ? savedIndex : saveIndex;
+
+              _StatsType? statsType;
+
+              if (preVideoIndex != -1 && parts[preVideoIndex + 1] == 'video') {
+                final videoType = parts[preVideoIndex + 2].replaceAll(':', '');
+
+                switch (videoType) {
+                  case '\'HUNTER_KILLED\'':
+                    statsType = _StatsType.kill;
+                    break;
+
+                  case '\'PLAYER_DOWNED\'':
+                    statsType = _StatsType.death;
+                    break;
+                }
+              }
+
+              if (statsType != null) {
+                statsEvents++;
+                _log.info('Parser', 'Recognized ${statsType.name}; source=$s');
+                _gameEventSubject.add(_StatsEvent(type: statsType));
+              } else if (s.contains('HUNTER_KILLED') ||
+                  s.contains('PLAYER_DOWNED')) {
+                _log.warning(
+                  'Parser',
+                  'Kill/death marker was not recognized as an event; source=$s',
+                );
+              }
+
+              final state = _findMissionBag(parts);
+              if (state != null) {
+                _log.info(
+                  'Parser',
+                  'Mission state recognized: $state; source=$s',
+                );
+                _gameEventSubject.add(_MissionState(state: state));
+              }
+            } catch (error, stackTrace) {
+              _log.error(
+                'Parser',
+                'Cannot parse appended line $lines at read offset=$startOffset; source=$s',
+                error,
+                stackTrace,
+              );
             }
           });
 
-      if (kDebugMode) {
-        final end = DateTime.now().millisecondsSinceEpoch;
-        print('Processed in ${end - start}ms');
+      _log.info(
+        'Reader',
+        'Read completed; bytes=$readBytes; lines=$lines; highlights_lines=$highlightsLines; stats_events=$statsEvents; next_offset=$length; elapsed_ms=${start.elapsedMilliseconds}',
+      );
+      if (readBytes != length - startOffset) {
+        _log.warning(
+          'Reader',
+          'Byte/character offset mismatch; bytes_read=$readBytes; offset_advanced=${length - startOffset}',
+        );
+      }
+      if (statsEvents == 0) {
+        _log.info(
+          'Parser',
+          'No new kill/death events in this batch; counters stay unchanged unless a mission starts. Check Steam +log_writetofileverbosity 3 and NVIDIA Highlights (Hunter killed / Player downed) if this persists',
+        );
       }
     }
   }
@@ -339,22 +494,48 @@ class TrackerEngine {
     }
   }
 
-  static Future<({String? state, String? map})> _findMissionState(
-    File logFile,
-  ) async {
+  Future<({String? state, String? map})> _findMissionState(File logFile) async {
     String? state;
     String? map;
+    var lines = 0;
+    var highlightsLines = 0;
 
     await logFile
         .openRead()
         .transform(const Utf8Decoder(allowMalformed: true))
         .transform(const LineSplitter())
         .forEach((s) {
-          final parts = s.split(' ');
-          state = _findMissionBag(parts) ?? state;
-          map = _findMissionMap(parts) ?? map;
+          lines++;
+          if (s.contains('HUNTER_KILLED') || s.contains('PLAYER_DOWNED')) {
+            highlightsLines++;
+          }
+          try {
+            final parts = s.split(' ');
+            state = _findMissionBag(parts) ?? state;
+            map = _findMissionMap(parts) ?? map;
+          } catch (error, stackTrace) {
+            _log.error(
+              'Parser',
+              'Cannot parse initial line $lines; source=$s',
+              error,
+              stackTrace,
+            );
+          }
         });
 
+    _log.info(
+      'Reader',
+      'Initial scan completed; lines=$lines; mission_state=$state; map=$map; existing_highlights_lines=$highlightsLines',
+    );
+    if (state == null) {
+      _log.warning('Reader', 'No mission state found in Game.log');
+    }
+    if (highlightsLines == 0) {
+      _log.warning(
+        'Highlights',
+        'No existing kill/death markers in Game.log. Check Steam +log_writetofileverbosity 3 and NVIDIA Highlights (Hunter killed / Player downed) if kills/deaths remain zero',
+      );
+    }
     return (state: state, map: map);
   }
 
