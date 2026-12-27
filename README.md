@@ -4,6 +4,8 @@
 
 A minimal application for displaying **Hunt: Showdown** statistics for the current session.
 
+The Flutter app in this directory is the main version. The [Rust version](./rust/README.md) uses the same WAV files in [assets](./assets/).
+
 ## Available statistics
 
 - Number of matches

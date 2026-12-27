@@ -1,4 +1,5 @@
 # Miscellaneous
+/rust/target/
 *.class
 *.log
 *.pyc
