@@ -22,7 +22,7 @@ pub struct Server {
     tx: Sender<Command>,
     worker: Option<JoinHandle<()>>,
     #[cfg(test)]
-    addr: std::net::SocketAddr,
+    pub(crate) addr: std::net::SocketAddr,
 }
 
 enum Command {

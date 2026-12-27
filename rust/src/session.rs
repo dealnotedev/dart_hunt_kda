@@ -1,39 +1,7 @@
-use crate::game_log::Event;
+use crate::Change;
 use std::cmp::Ordering;
 
-// Keep the labels used by existing OBS sources, including the spelling of #10.
-const ANNOUNCEMENTS: [&str; 13] = [
-    "First Blood",
-    "Double Kill",
-    "Multi Kill",
-    "Rampage",
-    "Killing Spree",
-    "Dominating",
-    "Unstoppable",
-    "Mega Kill",
-    "Ultra Kill",
-    "Whicked Sick",
-    "Monster Kill",
-    "Holy Shit",
-    "God Like",
-];
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Cue {
-    Kill {
-        number: u32,
-        streak: u32,
-        total_streak: u32,
-    },
-    Death,
-    Map(&'static str),
-}
-
-pub fn announcement(number: u32) -> (usize, &'static str) {
-    let index = (number as usize).clamp(1, ANNOUNCEMENTS.len());
-    (index, ANNOUNCEMENTS[index - 1])
-}
-
+/// Only counters and history cross the thread boundary into the banner.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Session {
     pub matches: u32,
@@ -42,57 +10,34 @@ pub struct Session {
     pub deaths: u32,
     pub match_kills: u32,
     pub match_deaths: u32,
-    active: bool,
-    streak: u32,
-    match_streak: u32,
+    pub streak: u32,
+    pub match_streak: u32,
 }
 
 impl Session {
-    pub fn apply(&mut self, event: Event) -> Option<Cue> {
-        match event {
-            Event::Mission(active) => {
-                if active && !self.active {
-                    self.matches += 1;
-                    self.match_kills = 0;
-                    self.match_deaths = 0;
-                    self.match_streak = 0;
-                }
-                self.active = active;
+    pub(crate) fn record(&mut self, change: Change) {
+        match change {
+            Change::Started => {
+                self.matches += 1;
+                self.match_kills = 0;
+                self.match_deaths = 0;
+                self.match_streak = 0;
             }
-            Event::Finished(extracted) => {
-                // EAC can disconnect before the final MissionStarted message.
-                // Only the mission state itself marks the transition to idle.
-                self.history.push(extracted);
-            }
-            Event::Kill => {
+            Change::Finished(extracted) => self.history.push(extracted),
+            Change::Kill => {
                 self.kills += 1;
                 self.match_kills += 1;
                 self.streak += 1;
                 self.match_streak += 1;
-                return Some(Cue::Kill {
-                    number: self.match_kills,
-                    streak: self.match_streak,
-                    total_streak: self.streak,
-                });
             }
-            Event::Death => {
+            Change::Death => {
                 self.deaths += 1;
                 self.match_deaths += 1;
                 self.streak = 0;
                 self.match_streak = 0;
-                return Some(Cue::Death);
             }
-            Event::Map(map) => {
-                return Some(Cue::Map(match map.as_str() {
-                    "levels/creek" => "creek",
-                    "levels/colorado" => "colorado",
-                    "levels/cemetery" => "cemetery",
-                    "levels/civilwar" => "civilwar",
-                    _ => return None,
-                }));
-            }
+            Change::MapLoaded | Change::Resumed => {}
         }
-        None
     }
 
     pub fn kd(&self) -> f64 {
@@ -114,72 +59,31 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use Event::*;
+    use Change::*;
 
     #[test]
-    fn match_transitions_preserve_session_but_reset_match_counters() {
+    fn trends_and_streaks_compare_against_previous_matches() {
         let mut s = Session::default();
         assert!(s.kd().is_nan());
-        s.apply(Mission(true));
-        s.apply(Kill);
-        s.apply(Mission(true));
+        s.record(Started);
+        s.record(Kill);
         assert!(s.kd().is_infinite());
-        assert_eq!((s.matches, s.match_kills), (1, 1));
-        s.apply(Death);
+        s.record(Death);
+        s.record(Kill);
         assert_eq!(
-            s.apply(Kill),
-            Some(Cue::Kill {
-                number: 2,
-                streak: 1,
-                total_streak: 1
-            })
+            (s.match_kills, s.match_deaths, s.streak, s.match_streak),
+            (2, 1, 1, 1)
         );
-        s.apply(Finished(true));
-        s.apply(Mission(false));
-        assert_eq!((s.match_kills, s.match_deaths), (2, 1));
-        s.apply(Mission(true));
+        s.record(Finished(true));
+        s.record(Started);
         assert_eq!((s.matches, s.match_kills, s.match_deaths), (2, 0, 0));
-        assert_eq!(
-            s.apply(Kill),
-            Some(Cue::Kill {
-                number: 1,
-                streak: 1,
-                total_streak: 2
-            })
-        );
+        s.record(Kill);
+        assert_eq!((s.streak, s.match_streak), (2, 1));
         assert_eq!(s.trend(), Ordering::Greater);
-        s.apply(Death);
+        s.record(Death);
         assert_eq!(s.kd(), 1.5);
         assert_eq!(s.trend(), Ordering::Less);
-        s.apply(Finished(false));
+        s.record(Finished(false));
         assert_eq!(s.history, [true, false]);
-    }
-
-    #[test]
-    fn disconnect_can_precede_the_last_mission_heartbeat() {
-        let mut s = Session::default();
-        for event in [
-            Mission(true),
-            Kill,
-            Finished(false),
-            Mission(true),
-            Mission(false),
-        ] {
-            s.apply(event);
-        }
-        assert_eq!((s.matches, s.match_kills), (1, 1));
-        assert_eq!(s.history, [false]);
-        s.apply(Mission(true));
-        assert_eq!((s.matches, s.match_kills), (2, 0));
-    }
-
-    #[test]
-    fn announcement_depends_on_match_kills_and_caps_at_thirteen() {
-        assert_eq!(announcement(1), (1, "First Blood"));
-        assert_eq!(announcement(2), (2, "Double Kill"));
-        assert_eq!(announcement(20), (13, "God Like"));
-        let mut s = Session::default();
-        assert_eq!(s.apply(Map("levels/creek".into())), Some(Cue::Map("creek")));
-        assert_eq!(s.apply(Map("menu".into())), None);
     }
 }

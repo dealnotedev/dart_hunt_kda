@@ -40,7 +40,29 @@ Hunt Stats picks the newest `user\Game.log` from Steam libraries containing `Hun
 
 To bypass discovery, run `hunt_stats.exe --game-log "D:\Games\Hunt Showdown 1896\user\Game.log"`.
 
-At startup, only the latest mission state and map are restored. Once a second the tracker reads new records. Previous kills and deaths stay out of the session. The app keeps statistics in memory and never writes `stats.txt` or a diagnostic log. Exit and restart to reset the session.
+## Tracking a session
+
+Keep the tracker running across game restarts. On launch it reads the current log in order. An active game appears as one match with zero kills and deaths. Old results, sounds and OBS events are skipped. Exiting the tracker resets the session. Statistics stay in memory. The app writes neither `stats.txt` nor a diagnostic log.
+
+| Situation | Decision |
+| --- | --- |
+| Joining a game | A playable level and `MissionStarted` are both required. After a lobby is identified they may arrive in either order. A mission restored in the menu does not start a match. |
+| Reconnect or game crash | The latest unfinished lobby survives a menu visit or log replacement. Rejoining that ID keeps the match, all counters, both streaks and history. A different ID starts a new match even on the same map. |
+| Missing ID on either side | Require the same map and a confirmed `MissionReconnectSuccess` or reconnect fast-forward. A reconnect offer alone is insufficient. |
+| Shooting range | A local range mission, its loading banner or `levels/shooting` stops scoring. Range and menu highlights and results are ignored. A UI mention alone has no effect. |
+| Highlights | Count each saved or failed NVIDIA kill or down in an active match, including separate events with identical timestamps. |
+| End of play | `ContentsDumped` and `Empty` stop scoring. One EAC result can still arrive before the next level. `MissionRequested` means extraction. `UserRequested` and `GameSessionEnded` mean loss. Unknown reasons and crashes leave the result open. |
+
+A video record has no lobby ID. A delayed range highlight first delivered during the next active match cannot be distinguished from live play. If the game omits a required level or start record, the tracker waits for a valid one. See the [shared rules](../docs/tracker.md) and [scenario checks and limits](../docs/audits/tracker/2026-12-27-scenarios.md).
+
+### Extending the tracker
+
+1. [GameLog](src/game_log.rs) polls once a second. It keeps partial records as bytes and commits the cursor only after a successful read. A complete video name can arrive before its newline and is delivered once. A temporary read failure keeps the cursor.
+2. [The parser](src/parser.rs) maps individual records to typed events. Add anonymized positive and negative records here when a new game build changes its log format.
+3. [MatchTracker](src/match_tracker.rs) decides which events count. The desktop app uses `restore` for startup and `log_replaced` before processing a replacement. Extend the transitions and [scenario tests](tests/match_scenarios.rs) together. [Session](src/session.rs) updates counters only for accepted changes.
+4. [The watcher](src/tracker.rs) publishes live kills to OBS, queues sounds and updates the banner once per changed batch. A full audio queue can skip a sound without delaying scoring or OBS.
+
+The reader checks the first 256 bytes and up to 256 bytes before the cursor on growth, metadata changes and every tenth idle poll. Truncation or a sample mismatch discards the unfinished line and starts a new file. A rewrite with identical samples can go undetected. Rewriting old events after truncation can count them again.
 
 ## Sounds
 
@@ -72,12 +94,26 @@ Connect one or more WebSocket clients to `ws://127.0.0.1:4080/v1/events`. Each c
 
 A death resets both streaks. The session streak carries over to the next match. If port 4080 is busy, the app keeps tracking, displaying statistics and playing sounds while it retries every five seconds.
 
+## Offline replay
+
+Run in `rust/` to process backups and the current log as live input. The example uses the same reader, parser and match tracker as the app. It signals a replacement between files, leaves the logs untouched and runs without the window, audio or OBS.
+
+```powershell
+cargo run --locked --release --example replay_tracker -- 'D:\SteamLibrary\steamapps\common\Hunt Showdown 1896\user'
+```
+
+You can also supply a `LogBackups` directory or individual files in chronological order. Directory mode sorts backups by launch time and reads `Game.log` last. If any launch date is missing it orders the backups by modification time. For copied files with unreliable dates, specify their order explicitly.
+
+Add `--trace` immediately after `--` for one CSV row per accepted match or score change. Columns are action, matches, kills, deaths, match kills, match deaths, session streak, match streak, active and history (`1` for extraction, `0` for loss). Rows contain no player or lobby IDs.
+
+The 27 December 2026 comparison of 43 backups and the current log matched Flutter across all 1,333 changes. Both counted 277 matches, 2 resumes, 415 kills, 363 downs, 72 extractions, 204 losses and one unresolved match. The range and menu excluded four kills and five downs. Startup and subsequent counts also agreed at 8,580 event boundaries within the files. These counts apply to that snapshot only.
+
 ## Tests
 
 Run these commands inside `rust/`.
 
 ```powershell
-cargo test --locked
+cargo test --all-targets --locked
 cargo clippy --all-targets --locked -- -D warnings
 cargo fmt --all --check
 ```

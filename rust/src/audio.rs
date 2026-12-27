@@ -1,4 +1,3 @@
-use crate::session::{Cue, announcement};
 use std::{
     env,
     ffi::OsStr,
@@ -12,6 +11,35 @@ use windows_sys::Win32::{
     Media::Audio::{PlaySoundW, SND_FILENAME, SND_NODEFAULT, SND_RESOURCE, SND_SYNC},
     System::LibraryLoader::GetModuleHandleW,
 };
+
+// Keep the labels used by existing OBS sources, including the spelling of #10.
+const ANNOUNCEMENTS: [&str; 13] = [
+    "First Blood",
+    "Double Kill",
+    "Multi Kill",
+    "Rampage",
+    "Killing Spree",
+    "Dominating",
+    "Unstoppable",
+    "Mega Kill",
+    "Ultra Kill",
+    "Whicked Sick",
+    "Monster Kill",
+    "Holy Shit",
+    "God Like",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cue {
+    Kill(u32),
+    Death,
+    Map(&'static str),
+}
+
+pub fn announcement(number: u32) -> (usize, &'static str) {
+    let index = (number as usize).clamp(1, ANNOUNCEMENTS.len());
+    (index, ANNOUNCEMENTS[index - 1])
+}
 
 // PlaySound is synchronous on its own thread so rapid kills are heard in order.
 // Bound the backlog in case the game replaces its log with a large batch.
@@ -34,11 +62,11 @@ fn wide(s: &OsStr) -> Vec<u16> {
 
 fn play(dir: Option<&Path>, cue: Cue) {
     let name = match cue {
-        Cue::Kill { number, .. } => format!("sx_kill_{}", announcement(number).0),
+        Cue::Kill(number) => format!("sx_kill_{}", announcement(number).0),
         Cue::Map(map) => map.to_owned(),
         Cue::Death => "death".to_owned(),
     };
-    let fallback = matches!(cue, Cue::Kill { .. }).then_some("kill");
+    let fallback = matches!(cue, Cue::Kill(_)).then_some("kill");
     let names = std::iter::once(name.as_str()).chain(fallback);
 
     // External files allow replacing sounds without rebuilding the executable.
@@ -84,6 +112,13 @@ fn play_file(path: &Path) -> bool {
 mod tests {
     use super::*;
     use windows_sys::{Win32::System::LibraryLoader::*, core::w};
+
+    #[test]
+    fn announcement_depends_on_match_kills_and_caps_at_thirteen() {
+        assert_eq!(announcement(1), (1, "First Blood"));
+        assert_eq!(announcement(2), (2, "Double Kill"));
+        assert_eq!(announcement(20), (13, "God Like"));
+    }
 
     #[test]
     fn embedded_sounds_match_the_shared_wav_files() {

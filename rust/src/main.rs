@@ -3,9 +3,7 @@
 mod audio;
 mod banner;
 mod discovery;
-mod game_log;
 mod server;
-mod session;
 mod tracker;
 mod window;
 
