@@ -12,7 +12,16 @@ The Flutter app in this directory is the main version. The [Rust version](./rust
 - Deaths, including a separate count for the current match
 - Kills, including a separate count for the current match
 - K/D ratio
-- Match results in chronological order: successful extraction or death
+- Recorded match results in chronological order (extraction or loss)
+
+The Flutter tracker keeps the current match, its counters and streaks when
+you reconnect to the same lobby, including after restarting Hunt. Keep Hunt
+Stats running during the restart. Starting Hunt Stats starts a fresh session.
+The shooting range and menu do not add statistics or produce kill broadcasts.
+A match interrupted without a confirmed outcome has no result dot.
+
+See the [Flutter tracker guide](docs/tracker.md) for the matching rules, how
+to extend the parser, and how to replay archived logs offline.
 
 > [!TIP]
 > Place a `kill.wav` or `death.wav` file in the assets directory to play a sound when you get a kill or die.
@@ -55,6 +64,6 @@ A heartbeat records reader progress and counters every minute, even when
 For zero statistics, run the application, play a match, and copy `hunt_stats.log`
 before restarting. Existing kills and deaths are not replayed on startup.
 
-If automatic Steam discovery fails, `settings.json` is checked beside the
-executable and then in the working directory every five seconds. Its `hunt_path`
-must point to the game directory.
+Until it finds `Game.log`, the Flutter tracker checks Steam every five seconds,
+then tries `settings.json` beside the executable and in the working directory.
+Its `hunt_path` must point to the game directory.

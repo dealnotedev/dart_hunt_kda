@@ -1,4 +1,17 @@
 class HuntBundle {
+  static const empty = HuntBundle(
+    kills: 0,
+    deaths: 0,
+    assists: 0,
+    currentMatchKills: 0,
+    currentMatchDeaths: 0,
+    currentMatchAssists: 0,
+    matches: 0,
+    history: [],
+    killStreak: 0,
+    currentMatchKillStreak: 0,
+  );
+
   final int kills;
 
   final int deaths;
@@ -19,7 +32,7 @@ class HuntBundle {
 
   final int currentMatchKillStreak;
 
-  HuntBundle(
+  const HuntBundle(
       {required this.kills,
       required this.deaths,
       required this.history,

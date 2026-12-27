@@ -5,14 +5,16 @@ import 'package:hunt_stats/app_logger.dart';
 import 'package:win32/win32.dart';
 
 class RingtonePlayer {
-  void playAudio() {}
-
-  static Future<void> play(String asset) async {
+  static Future<void> play(String asset, {String? fallback}) async {
     final log = AppLogger.instance;
     final directory = File(Platform.resolvedExecutable).parent.path;
-    final file = File('$directory\\data\\flutter_assets\\$asset');
+    final root = '$directory\\data\\flutter_assets';
+    var file = File('$root\\$asset');
 
     try {
+      if (fallback != null && !await file.exists()) {
+        file = File('$root\\$fallback');
+      }
       if (await file.exists()) {
         final result = using((arena) {
           return PlaySound(
@@ -28,12 +30,5 @@ class RingtonePlayer {
     } catch (error, stackTrace) {
       log.error('Audio', 'Cannot play ${file.path}', error, stackTrace);
     }
-  }
-
-  static Future<bool> isAssetExists(String asset) async {
-    final directory = File(Platform.resolvedExecutable).parent.path;
-    final file = File('$directory\\data\\flutter_assets\\$asset');
-
-    return file.exists();
   }
 }

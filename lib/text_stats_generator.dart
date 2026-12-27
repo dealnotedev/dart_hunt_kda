@@ -9,8 +9,12 @@ class TextStatsGenerator {
 
   TextStatsGenerator({required this.tableWidth, required this.style});
 
-  Future<void> write({required HuntBundle bundle, required File file}) async {
-    final log = AppLogger.instance;
+  Future<void> write({
+    required HuntBundle bundle,
+    required File file,
+    AppLogger? logger,
+  }) async {
+    final log = logger ?? AppLogger.instance;
     try {
       final String table = _generateTableContent(bundle);
       await file.writeAsString(_withPadding(table, padding: 1));

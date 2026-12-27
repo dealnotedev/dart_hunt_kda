@@ -7,15 +7,24 @@ import 'package:path/path.dart' as path;
 import 'package:win32_registry/win32_registry.dart';
 
 class HuntFinder {
-  static const _vdfCodec = VdfCodec();
-  final _log = AppLogger.instance;
+  HuntFinder({AppLogger? logger, this._steamDirectory, this._settingsFiles})
+    : _log = logger ?? AppLogger.instance;
 
-  Future<File> findHuntGameLogFile() async {
+  static const _vdfCodec = VdfCodec();
+  final AppLogger _log;
+  final Directory? _steamDirectory;
+  final List<File>? _settingsFiles;
+
+  /// One discovery attempt. The caller owns retries and cancellation so a
+  /// Game.log created by Steam after the tracker starts can still be found.
+  Future<File?> findHuntGameLogFile() async {
     _log.info('Discovery', 'Starting Game.log search');
-    final found = <File>[];
+    File? newest;
+    DateTime? modified;
+    var found = 0;
 
     try {
-      final steamDirectory = await _findSteamPath();
+      final steamDirectory = _steamDirectory ?? await _findSteamPath();
       if (steamDirectory != null) {
         final libraryFoldersFile = File(
           path.join(steamDirectory.path, 'config', 'libraryfolders.vdf'),
@@ -29,13 +38,12 @@ class HuntFinder {
           final vdf = await libraryFoldersFile.readAsString();
           final json = _vdfCodec.decode(vdf);
 
-          for (int i = 0; ; i++) {
-            final lib = json['libraryfolders'][i.toString()];
-            if (lib == null) {
-              break;
-            }
+          final libraries = json['libraryfolders'] as Map;
+          for (final entry in libraries.entries) {
+            final lib = entry.value;
+            if (lib is! Map || lib['path'] is! String) continue;
             final libPath = lib['path'] as String;
-            _log.info('Discovery', 'Steam library $i: $libPath');
+            _log.info('Discovery', 'Steam library ${entry.key}: $libPath');
             for (final game in ['Hunt Showdown', 'Hunt Showdown 1896']) {
               final file = File(
                 path.join(
@@ -47,13 +55,17 @@ class HuntFinder {
                   'Game.log',
                 ),
               );
-              if (await file.exists()) {
-                final stat = await file.stat();
+              final stat = await file.stat();
+              if (stat.type == FileSystemEntityType.file) {
                 _log.info(
                   'Discovery',
                   'Candidate: ${file.path}; bytes=${stat.size}; modified=${stat.modified.toUtc().toIso8601String()}',
                 );
-                found.add(file);
+                found++;
+                if (modified == null || stat.modified.isAfter(modified)) {
+                  newest = file;
+                  modified = stat.modified;
+                }
               } else {
                 _log.info('Discovery', 'Candidate missing: ${file.path}');
               }
@@ -64,11 +76,10 @@ class HuntFinder {
         }
       }
 
-      final newest = _getNewest(found);
       if (newest != null) {
         _log.info(
           'Discovery',
-          'Selected Game.log: ${newest.absolute.path}; source=Steam; newest of ${found.length} candidates',
+          'Selected Game.log: ${newest.absolute.path}; source=Steam; newest of $found candidates',
         );
         return newest;
       }
@@ -83,61 +94,57 @@ class HuntFinder {
 
     _log.warning(
       'Discovery',
-      'Game.log was not selected automatically; checking settings.json every 5 seconds',
+      'Game.log was not selected automatically; checking settings.json',
     );
-    return _awaitManualHuntDirectory();
+    return _fromSettings();
   }
 
-  static File? _getNewest(Iterable<File> files) {
-    final sorted = List<File>.from(files)
-      ..sort((l, r) => r.statSync().modified.compareTo(l.statSync().modified));
-    return sorted.isEmpty ? null : sorted.first;
-  }
+  Future<File?> _fromSettings() async {
+    final files =
+        _settingsFiles ??
+        {
+          path.join(
+            File(Platform.resolvedExecutable).parent.path,
+            'settings.json',
+          ),
+          path.absolute('settings.json'),
+        }.map(File.new);
 
-  Future<File> _awaitManualHuntDirectory() async {
-    final settingsPaths = {
-      path.join(File(Platform.resolvedExecutable).parent.path, 'settings.json'),
-      path.absolute('settings.json'),
-    };
-    _log.info('Settings', 'Settings search paths: ${settingsPaths.join('; ')}');
-
-    while (true) {
-      for (final settingsPath in settingsPaths) {
-        try {
-          final settings = File(settingsPath);
-          if (!await settings.exists()) {
-            _log.warning('Settings', 'Settings file missing: $settingsPath');
-            continue;
-          }
-          final data = json.decode(await settings.readAsString());
-          final huntPath = data['hunt_path'] as String;
-          if (huntPath.trim().isEmpty) {
-            throw const FormatException('hunt_path is empty');
-          }
-          final file = File(path.join(huntPath, 'user', 'Game.log'));
-          _log.info(
-            'Settings',
-            'Settings: $settingsPath; hunt_path=$huntPath; Game.log=${file.absolute.path}',
-          );
-
-          if (await file.exists()) {
-            final stat = await file.stat();
-            _log.info(
-              'Discovery',
-              'Selected Game.log: ${file.absolute.path}; source=$settingsPath; bytes=${stat.size}; modified=${stat.modified.toUtc().toIso8601String()}',
-            );
-            return file;
-          }
-          _log.warning(
-            'Settings',
-            'Game.log does not exist: ${file.absolute.path}',
-          );
-        } catch (error, stackTrace) {
-          _log.error('Settings', 'Cannot use $settingsPath', error, stackTrace);
+    for (final settings in files) {
+      final settingsPath = settings.path;
+      try {
+        if (!await settings.exists()) {
+          _log.warning('Settings', 'Settings file missing: $settingsPath');
+          continue;
         }
+        final data = json.decode(await settings.readAsString());
+        final huntPath = data['hunt_path'] as String;
+        if (huntPath.trim().isEmpty) {
+          throw const FormatException('hunt_path is empty');
+        }
+        final file = File(path.join(huntPath, 'user', 'Game.log'));
+        _log.info(
+          'Settings',
+          'Settings: $settingsPath; hunt_path=$huntPath; Game.log=${file.absolute.path}',
+        );
+
+        if (await file.exists()) {
+          final stat = await file.stat();
+          _log.info(
+            'Discovery',
+            'Selected Game.log: ${file.absolute.path}; source=$settingsPath; bytes=${stat.size}; modified=${stat.modified.toUtc().toIso8601String()}',
+          );
+          return file;
+        }
+        _log.warning(
+          'Settings',
+          'Game.log does not exist: ${file.absolute.path}',
+        );
+      } catch (error, stackTrace) {
+        _log.error('Settings', 'Cannot use $settingsPath', error, stackTrace);
       }
-      await Future.delayed(const Duration(seconds: 5));
     }
+    return null;
   }
 
   Future<Directory?> _findSteamPath() async {
