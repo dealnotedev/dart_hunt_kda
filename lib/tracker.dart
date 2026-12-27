@@ -476,13 +476,21 @@ class TrackerEngine {
           stackTrace,
         );
       }
-    });
+    }, isCompleteWithoutNewline: _isCompleteHighlight);
 
     _log.info(
       'Reader',
       'Read completed; bytes=${reader.offset - startOffset}; lines=$lines; highlights_lines=$highlightsLines; stats_events=$statsEvents; next_offset=${reader.offset}; elapsed_ms=${start.elapsedMilliseconds}',
     );
   }
+
+  static final _highlightRecord = RegExp(
+    r"^<[^>]+>\s+(?:\[Error\]\s+)?\[Geforce Experience\]\s+"
+    r"(?:Saved|Failed to save) video '(?:HUNTER_KILLED|PLAYER_DOWNED)'(?=$|[ :\t])",
+  );
+
+  static bool _isCompleteHighlight(String line) =>
+      _highlightRecord.hasMatch(line);
 
   static String? _findMissionMap(List<String> parts) {
     final index = parts.indexOf('PrepareLevel');
@@ -519,7 +527,7 @@ class TrackerEngine {
           stackTrace,
         );
       }
-    });
+    }, isCompleteWithoutNewline: _isCompleteHighlight);
 
     _log.info(
       'Reader',
