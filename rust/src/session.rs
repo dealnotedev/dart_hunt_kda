@@ -117,6 +117,23 @@ mod tests {
     use Event::*;
 
     #[test]
+    fn live_events_keep_trade_order_without_a_game_log() {
+        let mut s = Session::default();
+        s.apply(Kill);
+        s.apply(Kill);
+        assert_eq!(s.apply(Death), Some(Cue::Death));
+        assert_eq!(
+            s.apply(Kill),
+            Some(Cue::Kill {
+                number: 3,
+                streak: 1,
+                total_streak: 1
+            })
+        );
+        assert_eq!((s.matches, s.kills, s.deaths), (0, 3, 1));
+    }
+
+    #[test]
     fn match_transitions_preserve_session_but_reset_match_counters() {
         let mut s = Session::default();
         assert!(s.kd().is_nan());

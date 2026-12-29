@@ -4,14 +4,13 @@ use std::{
     ffi::OsStr,
     os::windows::ffi::OsStrExt,
     path::Path,
-    ptr::{null, null_mut},
+    ptr::null_mut,
     sync::mpsc::{self, SyncSender},
     thread,
 };
-use windows_sys::Win32::{
-    Media::Audio::{PlaySoundW, SND_FILENAME, SND_NODEFAULT, SND_RESOURCE, SND_SYNC},
-    System::LibraryLoader::GetModuleHandleW,
-};
+use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_FILENAME, SND_NODEFAULT, SND_SYNC};
+#[cfg(feature = "embedded-sounds")]
+use windows_sys::Win32::{Media::Audio::SND_RESOURCE, System::LibraryLoader::GetModuleHandleW};
 
 // PlaySound is synchronous on its own thread so rapid kills are heard in order.
 // Bound the backlog in case the game replaces its log with a large batch.
@@ -52,13 +51,14 @@ fn play(dir: Option<&Path>, cue: Cue) {
             }
         }
     }
+    #[cfg(feature = "embedded-sounds")]
     for key in names {
         let key = wide(OsStr::new(key));
         // SAFETY: key is NUL-terminated and lives throughout synchronous playback.
         let played = unsafe {
             PlaySoundW(
                 key.as_ptr(),
-                GetModuleHandleW(null()),
+                GetModuleHandleW(std::ptr::null()),
                 SND_RESOURCE | SND_SYNC | SND_NODEFAULT,
             )
         };
@@ -86,7 +86,7 @@ mod tests {
     use windows_sys::{Win32::System::LibraryLoader::*, core::w};
 
     #[test]
-    fn embedded_sounds_match_the_shared_wav_files() {
+    fn wave_resources_match_the_selected_build() {
         let shared = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
         let maps = ["creek", "colorado", "civilwar", "cemetery"];
         let mut keys: Vec<_> = maps.map(String::from).into();
@@ -97,12 +97,16 @@ mod tests {
             }
         }
         for name in keys {
-            let source = std::fs::read(shared.join(format!("{name}.wav"))).unwrap();
             let key = wide(OsStr::new(&name));
             unsafe {
-                let module = GetModuleHandleW(null());
+                let module = GetModuleHandleW(std::ptr::null());
                 let res = FindResourceW(module, key.as_ptr(), w!("WAVE"));
+                if !cfg!(feature = "embedded-sounds") {
+                    assert!(res.is_null(), "Unexpected embedded {name}.wav");
+                    continue;
+                }
                 assert!(!res.is_null(), "{name}");
+                let source = std::fs::read(shared.join(format!("{name}.wav"))).unwrap();
                 let size = SizeofResource(module, res) as usize;
                 assert_eq!(size, source.len(), "{name}");
                 let data = LockResource(LoadResource(module, res));

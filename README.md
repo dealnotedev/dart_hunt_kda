@@ -1,10 +1,16 @@
+## Test the NVIDIA Highlights observer
+
+[Download the Windows x64 ZIP](https://github.com/dealnotedev/dart_hunt_kda/raw/refs/heads/feature/nvidia-passive-observer/rust/observer/hunt_observer-windows-x64.zip) · [English test guide](./rust/observer/README.md)
+
+Extract the ZIP and run `.\hunt_observer.exe --observe` in PowerShell. This experiment checks whether NVIDIA App delivers kill and down events to a second client while keeping its own clips. It needs no Game.log or changes to Hunt's launch options. The setup below applies to the regular tracker.
+
 ## What is this?
 
 ![Session statistics](./screens/kda_preview.png)
 
 A minimal application for displaying **Hunt: Showdown** statistics for the current session.
 
-The Flutter app in this directory is the main version. The [Rust version](./rust/README.md) uses the same WAV files in [assets](./assets/).
+The setup below is for the Flutter app. The [native Windows version](./rust/README.md) also runs alongside NVIDIA Highlights by default. Its optional `--direct` mode is for use without NVIDIA clip recording.
 
 ## Available statistics
 

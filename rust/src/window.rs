@@ -1,6 +1,7 @@
 use crate::{
     banner::{Banner, Language},
-    tracker,
+    highlights::Status,
+    tracker::{self, Detection, Mode},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -63,7 +64,7 @@ pub fn error(message: &str) {
     }
 }
 
-pub fn run(silent: bool, path: Option<PathBuf>) -> io::Result<()> {
+pub fn run(silent: bool, path: Option<PathBuf>, mode: Mode) -> io::Result<()> {
     let (hwnd, _class) = create_window()?;
     update_tray(hwnd, NIM_ADD);
     if !silent || !HAS_TRAY.get() {
@@ -77,7 +78,7 @@ pub fn run(silent: bool, path: Option<PathBuf>) -> io::Result<()> {
     UPDATES.set(Some(rx));
     let handle = hwnd as usize;
     let tracker = thread::spawn(move || {
-        tracker::watch(path, shutdown, |snapshot| {
+        tracker::watch(path, mode, shutdown, |snapshot| {
             if tx.send(snapshot).is_ok() {
                 // Posting to a window that is already closed just fails.
                 unsafe {
@@ -228,7 +229,24 @@ fn update_tray(hwnd: HWND, operation: u32) {
         } else {
             lang.text("unavailable", "недоступний")
         };
-        format!("Hunt: Stats\nGame.log · {log}\nOBS · {obs}")
+        let (source, kd) = match b.data.highlights {
+            Detection::Waiting => ("NVIDIA", lang.text("waiting for K/D", "очікування K/D")),
+            Detection::Observed => ("NVIDIA", lang.text("K/D received", "K/D отримано")),
+            Detection::Direct(status) => (
+                "Direct",
+                match status {
+                    Status::Waiting => lang.text("waiting for Hunt", "очікування Hunt"),
+                    Status::Busy => lang.text("pipe busy / denied", "канал зайнятий / заборонено"),
+                    Status::Unavailable => lang.text("unavailable", "недоступний"),
+                    Status::Connected => lang.text("SDK connected", "SDK підключено"),
+                    Status::Partial => lang.text("incomplete config", "неповні дані"),
+                    Status::Ready => lang.text("ready", "готово"),
+                    Status::Live => lang.text("live", "активно"),
+                    Status::Unsupported => lang.text("unsupported data", "несумісні дані"),
+                },
+            ),
+        };
+        format!("Hunt: Stats\n{source} · {kd}\nGame.log · {log}\nOBS · {obs}")
     });
     unsafe {
         let mut icon = NOTIFYICONDATAW {

@@ -44,14 +44,6 @@ fn parse(bytes: &[u8]) -> Option<Event> {
                     _ => None,
                 };
             }
-            // Both "Saved video" and "Failed to save video" signal a highlight.
-            "Saved" | "save" if words.next()? == "video" => {
-                return match words.next()?.trim_end_matches(':') {
-                    "'HUNTER_KILLED'" => Some(Event::Kill),
-                    "'PLAYER_DOWNED'" => Some(Event::Death),
-                    _ => None,
-                };
-            }
             _ => {}
         }
     }
@@ -64,7 +56,8 @@ pub struct GameLog {
     created: Option<SystemTime>,
     tail: Vec<u8>,
     pending: Vec<u8>,
-    delivered: bool,
+    highlights: bool,
+    skip_highlight: bool,
 }
 
 // A restart can truncate and regrow Game.log past the old offset between polls.
@@ -77,6 +70,49 @@ fn tail_at(file: &mut (impl Read + Seek), end: u64) -> io::Result<Vec<u8>> {
 }
 
 impl GameLog {
+    pub fn with_highlights() -> Self {
+        Self {
+            highlights: true,
+            ..Self::default()
+        }
+    }
+
+    fn highlight(&self) -> Option<Event> {
+        if !self.highlights || self.skip_highlight {
+            return None;
+        }
+        // Only accept a result at the start of a record, after known log prefixes.
+        let mut line = std::str::from_utf8(&self.pending).ok()?.trim_start();
+        if let Some(stamped) = line.strip_prefix('<') {
+            let (time, rest) = stamped.split_once('>')?;
+            if time.is_empty()
+                || !time
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b':' | b'.'))
+            {
+                return None;
+            }
+            line = rest.trim_start();
+        }
+        for prefix in ["[Error]", "[Geforce Experience]", "[GeForce Experience]"] {
+            if let Some(rest) = line.strip_prefix(prefix) {
+                line = rest.trim_start();
+            }
+        }
+        let result = line
+            .strip_prefix("Saved video '")
+            .or_else(|| line.strip_prefix("Failed to save video '"))?;
+        let (id, suffix) = result.split_once('\'')?;
+        if !suffix.is_empty() && !suffix.starts_with([':', ' ', '\t', '\r', '\n']) {
+            return None;
+        }
+        match id {
+            "HUNTER_KILLED" => Some(Event::Kill),
+            "PLAYER_DOWNED" => Some(Event::Death),
+            _ => None,
+        }
+    }
+
     pub fn poll(&mut self, path: &Path) -> io::Result<Vec<Event>> {
         let mut file = File::open(path)?;
         let info = file.metadata()?;
@@ -99,7 +135,10 @@ impl GameLog {
             file.rewind()?;
             start = 0;
             events.push(Event::Mission(false));
-            Self::default()
+            Self {
+                highlights: self.highlights,
+                ..Self::default()
+            }
         } else if !initial && start == end {
             return Ok(events);
         } else {
@@ -117,6 +156,10 @@ impl GameLog {
                 events.push(event);
             }
         })?;
+        // A line already in progress at startup may still supply map or mission context.
+        if initial && !next.pending.is_empty() {
+            next.skip_highlight = true;
+        }
         events.extend(mission);
         events.extend(map);
         next.offset = Some(end);
@@ -138,23 +181,20 @@ impl GameLog {
             input.read_exact(&mut buffer[..n])?;
             remaining -= n as u64;
             for part in buffer[..n].split_inclusive(|b| matches!(b, b'\r' | b'\n')) {
-                if !self.delivered {
-                    self.pending.extend_from_slice(part);
-                }
+                self.pending.extend_from_slice(part);
                 if matches!(part.last(), Some(b'\r' | b'\n')) {
-                    if let Some(event) = parse(&self.pending) {
+                    if let Some(event) = self.highlight().or_else(|| parse(&self.pending)) {
                         emit(event);
                     }
                     self.pending.clear();
-                    self.delivered = false;
+                    self.skip_highlight = false;
                 }
             }
         }
-        // Highlights can be complete before the game flushes the line ending.
-        if let Some(event @ (Event::Kill | Event::Death)) = parse(&self.pending) {
+        // The closing quote may arrive before the error suffix or newline.
+        if let Some(event) = self.highlight() {
             emit(event);
-            self.pending.clear();
-            self.delivered = true;
+            self.skip_highlight = true;
         }
         Ok(())
     }
@@ -186,13 +226,39 @@ mod tests {
             [Mission(true), Map("levels/creek".into())]
         );
         assert!(poll(&mut reader, &old).is_empty());
-        assert_eq!(poll(&mut reader, &format!("{old}\r\n{DEATH}\n")), [Death]);
+        assert!(poll(&mut reader, &format!("{old}\r\n{DEATH}\n")).is_empty());
     }
 
     #[test]
-    fn split_utf8_and_highlights_are_delivered_once_even_before_crlf() {
-        let mut reader = GameLog::default();
-        let log = format!("їжа\r\n{KILL} suffix\r\n{DEATH}");
+    fn highlights_skip_complete_and_partial_history_but_keep_match_context() {
+        for old_tail in [KILL, "Saved video 'HUNTER_"] {
+            let mut reader = GameLog::with_highlights();
+            let old = format!(
+                "{DEATH}\nPrepareLevel 'levels/creek'\nCMetaMissionBag -> MissionStarted\n{old_tail}"
+            );
+            assert_eq!(
+                poll(&mut reader, &old),
+                [Mission(true), Map("levels/creek".into())]
+            );
+            let suffix = if old_tail == KILL { "" } else { "KILLED'" };
+            assert!(poll(&mut reader, &format!("{old}{suffix}")).is_empty());
+            assert_eq!(
+                poll(&mut reader, &format!("{old}{suffix}\r\n{DEATH}")),
+                [Death]
+            );
+        }
+        let mut reader = GameLog::with_highlights();
+        assert!(poll(&mut reader, "PrepareLevel 'levels/cre").is_empty());
+        assert_eq!(
+            poll(&mut reader, "PrepareLevel 'levels/creek'\n"),
+            [Map("levels/creek".into())]
+        );
+    }
+
+    #[test]
+    fn highlights_fire_once_per_line_as_soon_as_the_quote_arrives() {
+        let mut reader = GameLog::with_highlights();
+        let log = format!("їжа\r\n{KILL} suffix\r\n{KILL}\n{DEATH}\r\n");
         let mut events = Vec::new();
         for end in 0..=log.len() {
             let new = reader
@@ -201,18 +267,77 @@ mod tests {
             if end == "їжа\r\n".len() + KILL.len() {
                 assert_eq!(new, [Kill]);
             }
+            if end == log.find(": NVGSDK").unwrap() {
+                assert_eq!(new, [Death]);
+            }
             events.extend(new);
         }
-        assert_eq!(events, [Kill, Death]);
+        assert_eq!(events, [Kill, Kill, Death]);
+    }
+
+    #[test]
+    fn highlights_require_an_anchored_result_and_exact_quoted_id() {
+        let mut reader = GameLog::with_highlights();
+        assert!(poll(&mut reader, "").is_empty());
+        let log = format!(
+            "Configured ID HUNTER_KILLED\n[Chat] {KILL}\n<player> Saved video 'PLAYER_DOWNED'\n\
+             [Geforce Experience] Configured ID 'HUNTER_KILLED'\n\
+             [Geforce Experience] Saved video 'HUNTER_KILLED_EXTRA'\n\
+             Saved video 'PLAYER_DOWNED'x\nSaved video PLAYER_DOWNED\nsave video 'PLAYER_DOWNED'\n\
+             Saved video 'PLAYER_DOWNED'\nFailed to save video 'HUNTER_KILLED': NVGSDK_ERR_IPC_FAILED\n\
+             [Geforce Experience] Saved video 'HUNTER_KILLED'\n{DEATH}\n\
+             <00:14:10.157> [GeForce Experience] Saved video 'PLAYER_DOWNED'"
+        );
+        assert_eq!(poll(&mut reader, &log), [Death, Kill, Kill, Death, Death]);
+        assert!(poll(&mut reader, &log).is_empty());
+    }
+
+    #[test]
+    fn highlights_survive_replacement_without_inheriting_a_fragment_or_skip_flag() {
+        let mut reader = GameLog::with_highlights();
+        assert!(poll(&mut reader, "").is_empty());
+        assert!(poll(&mut reader, "Saved video 'HUNT").is_empty());
+        assert_eq!(poll(&mut reader, KILL), [Mission(false), Kill]);
+        assert_eq!(poll(&mut reader, DEATH), [Mission(false), Death]);
+        assert_eq!(poll(&mut reader, ""), [Mission(false)]);
+        assert_eq!(poll(&mut reader, KILL), [Kill]);
+    }
+
+    #[test]
+    fn split_records_keep_mission_context_but_ignore_all_highlight_results() {
+        let mut reader = GameLog::default();
+        let log = format!(
+            "їжа PrepareLevel 'levels/colorado'\r\nCMetaMissionBag state: MissionStarted\n\
+             {KILL}\n{DEATH}\r\nSaved video 'PLAYER_DOWNED'\n\
+             Failed to save video 'HUNTER_KILLED': NVGSDK_ERR_IPC_FAILED\n\
+             CMetaMissionBag state: ContentsDumped\n{KILL}"
+        );
+        let mut events = Vec::new();
+        for end in 0..=log.len() {
+            events.extend(
+                reader
+                    .read_snapshot(&mut Cursor::new(&log), end as u64, None)
+                    .unwrap(),
+            );
+        }
+        assert_eq!(
+            events,
+            [Map("levels/colorado".into()), Mission(true), Mission(false)]
+        );
     }
 
     #[test]
     fn restart_discards_a_fragment_and_tracks_the_new_file_from_byte_zero() {
         let mut reader = GameLog::default();
-        assert!(poll(&mut reader, "Saved video 'HUNT").is_empty());
-        assert_eq!(poll(&mut reader, KILL), [Mission(false), Kill]);
+        assert!(poll(&mut reader, "PrepareLevel 'levels/cre").is_empty());
+        let new = format!("{KILL}\nPrepareLevel 'levels/creek'\n");
+        assert_eq!(
+            poll(&mut reader, &new),
+            [Mission(false), Map("levels/creek".into())]
+        );
         assert_eq!(poll(&mut reader, ""), [Mission(false)]);
-        assert_eq!(poll(&mut reader, DEATH), [Death]);
+        let restarted = format!("{DEATH}\nCMetaMissionBag -> MissionStarted\n");
+        assert_eq!(poll(&mut reader, &restarted), [Mission(true)]);
     }
 
     #[test]

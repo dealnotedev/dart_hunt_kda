@@ -1,25 +1,43 @@
 use crate::{
     audio, discovery,
     game_log::{Event, GameLog},
+    highlights::{self, Status, Update},
+    log_watch::LogWatch,
     server::Server,
     session::{Cue, Session, announcement},
 };
 use std::{
     path::PathBuf,
-    sync::mpsc::{Receiver, RecvTimeoutError, SyncSender},
-    time::Duration,
+    sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError},
+    time::{Duration, Instant},
 };
+
+#[derive(Default)]
+pub enum Mode {
+    #[default]
+    Nvidia,
+    Direct,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Detection {
+    #[default]
+    Waiting,
+    Observed,
+    Direct(Status),
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub session: Session,
     pub tracking: bool,
+    pub highlights: Detection,
     pub obs_online: bool,
 }
 
 fn apply(
     session: &mut Session,
-    events: Vec<Event>,
+    events: impl IntoIterator<Item = Event>,
     server: Option<&Server>,
     sounds: &SyncSender<Cue>,
 ) {
@@ -42,43 +60,107 @@ fn apply(
     }
 }
 
-pub fn watch(mut path: Option<PathBuf>, stop: Receiver<()>, mut notify: impl FnMut(Snapshot)) {
+pub fn watch(path: Option<PathBuf>, mode: Mode, stop: Receiver<()>, notify: impl FnMut(Snapshot)) {
+    let run = |updates| track(path, stop, updates, audio::start(), 4080, notify);
+    // Select one source for the lifetime of the process. Even probing by
+    // binding the pipe could prevent NVIDIA from starting its own recorder.
+    match mode {
+        Mode::Nvidia => run(None),
+        Mode::Direct => highlights::listen(|updates| run(Some(updates))),
+    }
+}
+
+fn track(
+    mut path: Option<PathBuf>,
+    stop: Receiver<()>,
+    updates: Option<Receiver<Update>>,
+    sounds: SyncSender<Cue>,
+    port: u16,
+    mut notify: impl FnMut(Snapshot),
+) {
     let mut server = None;
-    let sounds = audio::start();
-    let mut reader = GameLog::default();
+    let mut changes = None;
+    let mut reader = if updates.is_some() {
+        GameLog::default()
+    } else {
+        GameLog::with_highlights()
+    };
     let mut state = Snapshot::default();
-    let mut retry = 0;
-    loop {
+    if updates.is_some() {
+        state.highlights = Detection::Direct(Status::Waiting);
+    }
+    let mut retry = Instant::now();
+    let mut poll = retry;
+    let mut combat = None;
+    while matches!(stop.try_recv(), Err(TryRecvError::Empty)) {
         let mut changed = false;
-        if retry == 0 {
+        if Instant::now() >= retry {
+            retry = Instant::now() + Duration::from_secs(5);
             if server.is_none() {
-                server = Server::bind(4080).ok();
+                server = Server::bind(port).ok();
                 state.obs_online = server.is_some();
                 changed = state.obs_online;
             }
             if path.is_none() {
                 path = discovery::find_log();
             }
-        }
-        retry = (retry + 1) % 5;
-
-        if let Some(path) = &path {
-            let result = reader.poll(path);
-            changed |= state.tracking != result.is_ok();
-            state.tracking = result.is_ok();
-            if let Ok(events) = result {
-                changed |= !events.is_empty();
-                apply(&mut state.session, events, server.as_ref(), &sounds);
+            if updates.is_none() && changes.is_none() {
+                changes = path.as_deref().and_then(LogWatch::open);
             }
+        }
+        // Direct mode drains already-written match boundaries before each
+        // request. NVIDIA mode reads all records in their original order.
+        if updates.is_none() || combat.is_some() || Instant::now() >= poll {
+            poll = Instant::now() + Duration::from_secs(1);
+            if let Some(path) = &path {
+                let result = reader.poll(path);
+                changed |= state.tracking != result.is_ok();
+                state.tracking = result.is_ok();
+                if let Ok(events) = result {
+                    changed |= !events.is_empty();
+                    if updates.is_none()
+                        && events
+                            .iter()
+                            .any(|event| matches!(event, Event::Kill | Event::Death))
+                    {
+                        state.highlights = Detection::Observed;
+                    }
+                    apply(&mut state.session, events, server.as_ref(), &sounds);
+                } else if updates.is_none() {
+                    state.highlights = Detection::Waiting;
+                }
+            }
+        }
+        if let Some(event) = combat.take() {
+            apply(&mut state.session, [event], server.as_ref(), &sounds);
+            changed = true;
         }
         if changed {
             notify(state.clone());
         }
-        if !matches!(
-            stop.recv_timeout(Duration::from_secs(1)),
-            Err(RecvTimeoutError::Timeout)
-        ) {
-            break;
+        let Some(updates) = &updates else {
+            // Also check every 100 ms in case the filesystem delayed or
+            // dropped a notification. An unavailable watcher falls back to polling.
+            if let Some(watch) = &changes {
+                if watch.wait(100).is_err() {
+                    changes = None;
+                }
+            } else if !matches!(
+                stop.recv_timeout(Duration::from_millis(100)),
+                Err(RecvTimeoutError::Timeout)
+            ) {
+                break;
+            }
+            continue;
+        };
+        match updates.recv_timeout(Duration::from_millis(100)) {
+            Ok(Update::State(status)) => {
+                state.highlights = Detection::Direct(status);
+                notify(state.clone());
+            }
+            Ok(Update::Combat(event)) => combat = Some(event),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
 }
@@ -89,7 +171,62 @@ mod tests {
     use std::{fs, io::Write, sync::mpsc};
 
     #[test]
-    fn one_log_batch_keeps_sound_order_and_individual_kill_numbers() {
+    fn nvidia_mode_follows_an_open_game_log_without_owning_the_pipe() {
+        assert!(matches!(Mode::default(), Mode::Nvidia));
+        let path = std::env::temp_dir().join(format!("hunt-live-{}.log", std::process::id()));
+        let mut file = fs::File::create(&path).unwrap();
+        const K: &str = "<21:20:01> [Geforce Experience] Saved video 'HUNTER_KILLED'";
+        const D: &str = "<21:20:01> [Geforce Experience] Saved video 'PLAYER_DOWNED'";
+        writeln!(file, "{K}\nCMetaMissionBag state: MissionStarted").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (stop, shutdown) = mpsc::channel();
+        let (sounds, cues) = mpsc::sync_channel(128);
+        let next = || rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let input = path.clone();
+        let worker = std::thread::spawn(move || {
+            track(Some(input), shutdown, None, sounds, 0, |s| {
+                let _ = tx.send(s);
+            });
+        });
+        let initial = next();
+        assert!(initial.tracking);
+        assert_eq!(initial.highlights, Detection::Waiting);
+        assert_eq!((initial.session.matches, initial.session.kills), (1, 0));
+
+        let mut elapsed = Vec::new();
+        for i in 0..100 {
+            let start = Instant::now();
+            // No newline after the highlight until the NEXT event.
+            let record = if i % 4 < 2 { K } else { D };
+            write!(file, "\r\n{record}").unwrap();
+            let s = next();
+            elapsed.push(start.elapsed());
+            assert_eq!(s.highlights, Detection::Observed);
+            assert_eq!(s.session.kills + s.session.deaths, i + 1);
+        }
+        elapsed.sort();
+        eprintln!(
+            "Synthetic append to snapshot, p50 {:?}, p95 {:?}",
+            elapsed[49], elapsed[94]
+        );
+        write!(file, "\r\n{K}\r\n{D}\nCMetaMissionBag state: Empty\nCMetaMissionBag state: MissionStarted\n{K}").unwrap();
+        let mut s = next().session;
+        while s.kills + s.deaths < 103 {
+            s = next().session;
+        }
+        assert_eq!(
+            (s.kills, s.deaths, s.matches, s.match_kills, s.match_deaths),
+            (52, 51, 2, 1, 0)
+        );
+        drop(stop);
+        worker.join().unwrap();
+        assert_eq!(cues.try_iter().count(), 103);
+        drop(file);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn only_live_events_count_even_if_the_same_kills_are_logged() {
         let path = std::env::temp_dir().join(format!("hunt-batch-{}.log", std::process::id()));
         fs::write(&path, "Saved video 'HUNTER_KILLED'\n").unwrap();
         let mut reader = GameLog::default();
@@ -106,6 +243,13 @@ mod tests {
         let mut session = Session::default();
         let (sounds, cues) = mpsc::sync_channel(5);
         apply(&mut session, reader.poll(&path).unwrap(), None, &sounds);
+        assert_eq!((session.matches, session.kills, session.deaths), (1, 0, 0));
+        apply(
+            &mut session,
+            [Event::Kill, Event::Death, Event::Kill],
+            None,
+            &sounds,
+        );
         assert!(reader.poll(&path).unwrap().is_empty());
         fs::remove_file(path).unwrap();
         assert_eq!((session.matches, session.kills, session.deaths), (1, 2, 1));
