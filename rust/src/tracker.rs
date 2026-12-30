@@ -12,11 +12,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Mode {
     #[default]
     Nvidia,
     Direct,
+    NoOverlay,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -30,6 +31,7 @@ pub enum Detection {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub session: Session,
+    pub no_overlay: bool,
     pub tracking: bool,
     pub highlights: Detection,
     pub obs_online: bool,
@@ -61,17 +63,18 @@ fn apply(
 }
 
 pub fn watch(path: Option<PathBuf>, mode: Mode, stop: Receiver<()>, notify: impl FnMut(Snapshot)) {
-    let run = |updates| track(path, stop, updates, audio::start(), 4080, notify);
+    let run = |updates| track(path, mode, stop, updates, audio::start(), 4080, notify);
     // Select one source for the lifetime of the process. Even probing by
     // binding the pipe could prevent NVIDIA from starting its own recorder.
     match mode {
         Mode::Nvidia => run(None),
-        Mode::Direct => highlights::listen(|updates| run(Some(updates))),
+        Mode::Direct | Mode::NoOverlay => highlights::listen(|updates| run(Some(updates))),
     }
 }
 
 fn track(
     mut path: Option<PathBuf>,
+    mode: Mode,
     stop: Receiver<()>,
     updates: Option<Receiver<Update>>,
     sounds: SyncSender<Cue>,
@@ -85,7 +88,10 @@ fn track(
     } else {
         GameLog::with_highlights()
     };
-    let mut state = Snapshot::default();
+    let mut state = Snapshot {
+        no_overlay: mode == Mode::NoOverlay,
+        ..Snapshot::default()
+    };
     if updates.is_some() {
         state.highlights = Detection::Direct(Status::Waiting);
     }
@@ -101,7 +107,7 @@ fn track(
                 state.obs_online = server.is_some();
                 changed = state.obs_online;
             }
-            if path.is_none() {
+            if !state.no_overlay && path.is_none() {
                 path = discovery::find_log();
             }
             if updates.is_none() && changes.is_none() {
@@ -110,7 +116,7 @@ fn track(
         }
         // Direct mode drains already-written match boundaries before each
         // request. NVIDIA mode reads all records in their original order.
-        if updates.is_none() || combat.is_some() || Instant::now() >= poll {
+        if !state.no_overlay && (updates.is_none() || combat.is_some() || Instant::now() >= poll) {
             poll = Instant::now() + Duration::from_secs(1);
             if let Some(path) = &path {
                 let result = reader.poll(path);
@@ -171,6 +177,67 @@ mod tests {
     use std::{fs, io::Write, sync::mpsc};
 
     #[test]
+    fn no_overlay_counts_direct_events_and_ignores_even_an_existing_log() {
+        let path = std::env::temp_dir().join(format!("hunt-no-overlay-{}.log", std::process::id()));
+        fs::write(
+            &path,
+            "CMetaMissionBag state: MissionStarted\nPrepareLevel 'levels/creek'\n",
+        )
+        .unwrap();
+        let (_stop, shutdown) = mpsc::channel();
+        let (tx, updates) = mpsc::channel();
+        let (sounds, cues) = mpsc::sync_channel(16);
+        let mut snapshots = Vec::new();
+        for update in [
+            Update::State(Status::Ready),
+            Update::State(Status::InGroup),
+            Update::State(Status::Live),
+            Update::Combat(Event::Kill),
+            Update::Combat(Event::Death),
+            Update::State(Status::Waiting),
+            Update::State(Status::Live),
+            Update::Combat(Event::Kill),
+        ] {
+            tx.send(update).unwrap();
+        }
+        drop(tx);
+        track(
+            Some(path.clone()),
+            Mode::NoOverlay,
+            shutdown,
+            Some(updates),
+            sounds,
+            0,
+            |s| snapshots.push(s),
+        );
+        fs::remove_file(path).unwrap();
+        assert!(
+            snapshots
+                .iter()
+                .all(|s| s.no_overlay && !s.tracking && s.session.matches == 0)
+        );
+        let last = snapshots.last().unwrap();
+        assert_eq!((last.session.kills, last.session.deaths), (2, 1));
+        assert_eq!(last.highlights, Detection::Direct(Status::Live));
+        assert_eq!(
+            cues.try_iter().collect::<Vec<_>>(),
+            [
+                Cue::Kill {
+                    number: 1,
+                    streak: 1,
+                    total_streak: 1
+                },
+                Cue::Death,
+                Cue::Kill {
+                    number: 2,
+                    streak: 1,
+                    total_streak: 1
+                }
+            ]
+        );
+    }
+
+    #[test]
     fn nvidia_mode_follows_an_open_game_log_without_owning_the_pipe() {
         assert!(matches!(Mode::default(), Mode::Nvidia));
         let path = std::env::temp_dir().join(format!("hunt-live-{}.log", std::process::id()));
@@ -184,7 +251,7 @@ mod tests {
         let next = || rx.recv_timeout(Duration::from_secs(3)).unwrap();
         let input = path.clone();
         let worker = std::thread::spawn(move || {
-            track(Some(input), shutdown, None, sounds, 0, |s| {
+            track(Some(input), Mode::Nvidia, shutdown, None, sounds, 0, |s| {
                 let _ = tx.send(s);
             });
         });

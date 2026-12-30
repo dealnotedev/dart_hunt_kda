@@ -20,6 +20,10 @@ use windows_sys::Win32::{
         WriteFile,
     },
     System::{
+        Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        },
         IO::{CancelIoEx, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED},
         Pipes::*,
     },
@@ -27,6 +31,39 @@ use windows_sys::Win32::{
 
 const NAME: &str = r"\\.\pipe\NvMessageBusBroadcast";
 const MAX_FRAME: usize = 4 * 1024 * 1024;
+
+// Only used if CreateSDKInstance didn't supply a recognizable game name.
+// Check the connecting PID's image name without opening the game's process.
+pub(super) fn hunt_executable(pid: u32) -> bool {
+    // SAFETY: The snapshot handle has a single owner and dwSize describes
+    // the writable buffer used for both enumeration calls.
+    unsafe {
+        let raw = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if raw == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let snapshot = OwnedHandle::from_raw_handle(raw);
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut ok = Process32FirstW(snapshot.as_raw_handle(), &mut entry);
+        while ok != 0 {
+            if entry.th32ProcessID == pid {
+                let name = entry
+                    .szExeFile
+                    .split(|c| *c == 0)
+                    .next()
+                    .unwrap_or_default();
+                let name = String::from_utf16_lossy(name);
+                return name.eq_ignore_ascii_case("HuntGame.exe")
+                    || name.eq_ignore_ascii_case("Hunt.exe");
+            }
+            ok = Process32NextW(snapshot.as_raw_handle(), &mut entry);
+        }
+    }
+    false
+}
 
 pub fn listen(consume: impl FnOnce(Receiver<Update>)) {
     listen_on(NAME, consume);
@@ -50,10 +87,14 @@ fn listen_on(name: &str, consume: impl FnOnce(Receiver<Update>)) {
 }
 
 fn run(name: &str, stop: &AtomicBool, tx: SyncSender<Update>) {
-    let mut state = None;
+    let mut state: Option<Status> = None;
     let mut send = |update| {
         if let Update::State(status) = update {
-            if state == Some(status) {
+            // Keep the last failure visible after an immediate disconnect.
+            // The next JOIN or any successful transition replaces the warning.
+            if state == Some(status)
+                || (status == Status::Waiting && state.is_some_and(Status::diagnostic))
+            {
                 return Ok(());
             }
             state = Some(status);
@@ -86,10 +127,10 @@ fn run(name: &str, stop: &AtomicBool, tx: SyncSender<Update>) {
             unsafe {
                 DisconnectNamedPipe(pipe.handle.as_raw_handle());
             }
-            let status = if result.is_err_and(|e| e.kind() == ErrorKind::InvalidData) {
-                Status::Unsupported
-            } else {
-                Status::Waiting
+            let status = match result.err().map(|e| e.kind()) {
+                Some(ErrorKind::InvalidData) => Status::Unsupported,
+                Some(ErrorKind::Unsupported) => Status::Encrypted,
+                _ => Status::Waiting,
             };
             if send(Update::State(status)).is_err() {
                 return;
@@ -199,10 +240,9 @@ impl<'a> Pipe<'a> {
             ..Client::default()
         };
         let mut frame = Vec::new();
-        let mut status = Status::Waiting;
         let mut handshake = Instant::now() + Duration::from_secs(10);
         loop {
-            self.deadline = (status == Status::Waiting).then_some(handshake);
+            self.deadline = client.status.initializing().then_some(handshake);
             let mut header = [0; 4];
             let n = self.read(&mut header)?;
             if n == 0 {
@@ -218,16 +258,18 @@ impl<'a> Pipe<'a> {
             }
             frame.resize(len, 0);
             self.read_exact(&mut frame)?;
+            let previous = client.status;
             let output = client.handle(&frame)?;
-            if let Some(event) = output.event {
-                send(Update::Combat(event))?;
-            }
-            if client.status != status {
-                status = client.status;
-                if status == Status::Waiting {
+            if let Some(issue) = output.issue {
+                send(Update::State(issue))?;
+            } else if client.status != previous || output.event.is_some() {
+                if client.status == Status::Waiting {
                     handshake = Instant::now() + Duration::from_secs(10);
                 }
-                send(Update::State(status))?;
+                send(Update::State(client.status))?;
+            }
+            if let Some(event) = output.event {
+                send(Update::Combat(event))?;
             }
             for msg in output.frames {
                 self.write_all(&(msg.0.len() as u32).to_be_bytes())?;
@@ -325,10 +367,12 @@ mod tests {
                 call(id, 14, Msg::default().put(2, "g").put(3, "HUNTER_KILLED"));
             }
             call("3", 14, Msg::default().put(2, "g").put(3, "PLAYER_DOWNED"));
+            assert_eq!(next(&rx), Update::State(Status::Joined));
             assert_eq!(next(&rx), Update::State(Status::Connected));
             assert_eq!(next(&rx), Update::State(Status::Ready));
-            assert_eq!(next(&rx), Update::Combat(Event::Kill));
+            assert_eq!(next(&rx), Update::State(Status::InGroup));
             assert_eq!(next(&rx), Update::State(Status::Live));
+            assert_eq!(next(&rx), Update::Combat(Event::Kill));
             assert_eq!(next(&rx), Update::Combat(Event::Kill));
             assert_eq!(next(&rx), Update::Combat(Event::Death));
             peer.write_all(&[0, 0]).unwrap();

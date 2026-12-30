@@ -23,6 +23,12 @@ For a smaller executable run `cargo build --release --locked --no-default-featur
 
 Drag the banner to move it and drag an edge to resize. Closing the window hides it in the system tray. Click the tray icon to restore it. Right-click the icon or the banner to exit. Use `-silent` to start in the tray. The interface uses Ukrainian on Ukrainian Windows and English otherwise.
 
+## Overlay off, session K/D without Game.log
+
+[Download the compact Windows x64 build](https://github.com/dealnotedev/dart_hunt_kda/raw/refs/heads/feature/nvidia-passive-observer/rust/no-overlay/hunt_no_overlay-windows-x64.zip) · [Test guide and status messages](no-overlay/README.md)
+
+Run `hunt_no_overlay.exe` before Hunt with NVIDIA Overlay switched off. The equivalent option on the regular executable is `hunt_stats.exe --no-overlay`. This active receiver skips discovery and all log reads. The banner shows the SDK connection stage, session K/D and totals. It has no per-match context. Both modes below remain available in the regular tracker. To build the compact standalone executable from `rust/`, run `cargo build --release --locked --no-default-features --bin hunt_no_overlay`.
+
 ## NVIDIA recording and live K/D (default)
 
 1. Leave NVIDIA App and its overlay running. Enable **Hunter killed** and **Player downed** in Hunt's Highlights settings.
@@ -56,7 +62,8 @@ Use `hunt_stats.exe --direct` only when you want the experimental metadata recei
 | --- | --- |
 | waiting for Hunt | The local pipe is open. The receiver is waiting for a recognized Hunt SDK instance. |
 | SDK connected | The SDK supplied a matching client PID and a recognized Hunt name. |
-| ready | Hunt registered both event types. No K/D has been observed since configuration. |
+| ready | Hunt registered both event types. |
+| group open | A group is open and both types are configured. |
 | live | An event has arrived on the configured connection. |
 | incomplete config | Only registered types count. One or both expected types are missing. |
 | pipe busy / denied, unavailable | The receiver could not open the pipe. It retries every five seconds. |

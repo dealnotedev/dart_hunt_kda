@@ -1,7 +1,7 @@
 use crate::{
     banner::{Banner, Language},
     highlights::Status,
-    tracker::{self, Detection, Mode},
+    tracker::{self, Detection, Mode, Snapshot},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -65,6 +65,12 @@ pub fn error(message: &str) {
 }
 
 pub fn run(silent: bool, path: Option<PathBuf>, mode: Mode) -> io::Result<()> {
+    if mode == Mode::NoOverlay {
+        BANNER.with_borrow_mut(|banner| {
+            banner.data.no_overlay = true;
+            banner.data.highlights = Detection::Direct(Status::Waiting);
+        });
+    }
     let (hwnd, _class) = create_window()?;
     update_tray(hwnd, NIM_ADD);
     if !silent || !HAS_TRAY.get() {
@@ -216,38 +222,79 @@ fn create_window() -> io::Result<(HWND, BannerClass)> {
     }
 }
 
+fn tray_text(data: &Snapshot, lang: Language) -> String {
+    let obs = if data.obs_online {
+        "127.0.0.1:4080"
+    } else {
+        lang.text("unavailable", "недоступний")
+    };
+    let (source, kd) = match data.highlights {
+        Detection::Waiting => ("NVIDIA", lang.text("waiting for K/D", "очікування K/D")),
+        Detection::Observed => ("NVIDIA", lang.text("K/D received", "K/D отримано")),
+        Detection::Direct(status) => (
+            lang.text("Direct", "Напряму"),
+            match status {
+                Status::Waiting => lang.text("waiting for Hunt", "очікування Hunt"),
+                Status::Joined => lang.text(
+                    "client joined, waiting for SDK",
+                    "клієнт приєднався, очікування SDK",
+                ),
+                Status::Connected => lang.text("SDK connected", "SDK підключено"),
+                Status::Partial => lang.text(
+                    "missing kill or down type",
+                    "бракує типу вбивства або падіння",
+                ),
+                Status::Ready => {
+                    lang.text("both K/D types registered", "обидва типи K/D зареєстровано")
+                }
+                Status::InGroup => lang.text(
+                    "group open, waiting for K/D",
+                    "групу відкрито, очікування K/D",
+                ),
+                Status::Live => lang.text("live K/D received", "отримано події K/D"),
+                Status::Busy => lang.text(
+                    "pipe busy or access denied",
+                    "канал зайнятий або доступ заборонено",
+                ),
+                Status::Unavailable => lang.text("cannot open pipe", "не вдалося відкрити канал"),
+                Status::Unsupported => lang.text("unsupported SDK data", "непідтримувані дані SDK"),
+                Status::Rejected => {
+                    lang.text("Hunt SDK session rejected", "сеанс SDK Hunt відхилено")
+                }
+                Status::Incompatible => {
+                    lang.text("unsupported SDK version", "версія SDK не підтримується")
+                }
+                Status::Encrypted => lang.text(
+                    "encrypted messages unsupported",
+                    "зашифровані дані не підтримуються",
+                ),
+                Status::MissingGroup => {
+                    lang.text("event without an open group", "подія без відкритої групи")
+                }
+                Status::MissingType => {
+                    lang.text("event type not registered", "тип події не зареєстровано")
+                }
+                Status::PidMismatch => lang.text(
+                    "SDK and pipe PIDs differ",
+                    "PID SDK відрізняється від PID клієнта",
+                ),
+            },
+        ),
+    };
+    if data.no_overlay {
+        let mode = lang.text("No overlay", "Без оверлею");
+        return format!("Hunt: Stats · {mode}\n{kd}\nOBS · {obs}");
+    }
+    let log = if data.tracking {
+        lang.text("reading", "читання")
+    } else {
+        lang.text("waiting", "очікування")
+    };
+    format!("Hunt: Stats\n{source} · {kd}\nGame.log · {log}\nOBS · {obs}")
+}
+
 fn update_tray(hwnd: HWND, operation: u32) {
-    let lang = Language::system();
-    let tip = BANNER.with_borrow(|b| {
-        let log = if b.data.tracking {
-            lang.text("reading", "читання")
-        } else {
-            lang.text("waiting", "очікування")
-        };
-        let obs = if b.data.obs_online {
-            "127.0.0.1:4080"
-        } else {
-            lang.text("unavailable", "недоступний")
-        };
-        let (source, kd) = match b.data.highlights {
-            Detection::Waiting => ("NVIDIA", lang.text("waiting for K/D", "очікування K/D")),
-            Detection::Observed => ("NVIDIA", lang.text("K/D received", "K/D отримано")),
-            Detection::Direct(status) => (
-                "Direct",
-                match status {
-                    Status::Waiting => lang.text("waiting for Hunt", "очікування Hunt"),
-                    Status::Busy => lang.text("pipe busy / denied", "канал зайнятий / заборонено"),
-                    Status::Unavailable => lang.text("unavailable", "недоступний"),
-                    Status::Connected => lang.text("SDK connected", "SDK підключено"),
-                    Status::Partial => lang.text("incomplete config", "неповні дані"),
-                    Status::Ready => lang.text("ready", "готово"),
-                    Status::Live => lang.text("live", "активно"),
-                    Status::Unsupported => lang.text("unsupported data", "несумісні дані"),
-                },
-            ),
-        };
-        format!("Hunt: Stats\n{source} · {kd}\nGame.log · {log}\nOBS · {obs}")
-    });
+    let tip = BANNER.with_borrow(|b| tray_text(&b.data, Language::system()));
     unsafe {
         let mut icon = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -271,7 +318,8 @@ fn update_tray(hwnd: HWND, operation: u32) {
                 class.hIconSm
             };
         }
-        for (dest, c) in icon.szTip.iter_mut().zip(tip.encode_utf16()) {
+        let capacity = icon.szTip.len() - 1;
+        for (dest, c) in icon.szTip.iter_mut().zip(tip.encode_utf16().take(capacity)) {
             *dest = c;
         }
         let ok = Shell_NotifyIconW(operation, &icon) != 0;
@@ -465,4 +513,28 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_separates_log_tracking_from_no_overlay() {
+        let mut data = Snapshot {
+            no_overlay: true,
+            highlights: Detection::Direct(Status::InGroup),
+            obs_online: true,
+            ..Snapshot::default()
+        };
+        for lang in [Language::English, Language::Ukrainian] {
+            let tip = tray_text(&data, lang);
+            assert!(tip.contains(lang.text("group open", "групу відкрито")));
+            assert!(tip.contains("127.0.0.1:4080"));
+            assert!(!tip.contains("Game.log"));
+            assert!(tip.encode_utf16().count() < NOTIFYICONDATAW::default().szTip.len());
+        }
+        data.no_overlay = false;
+        assert!(tray_text(&data, Language::English).contains("Game.log"));
+    }
 }

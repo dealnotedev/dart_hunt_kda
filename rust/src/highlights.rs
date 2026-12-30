@@ -21,11 +21,38 @@ pub enum Status {
     Waiting,
     Busy,
     Unavailable,
+    Joined,
     Connected,
     Partial,
     Ready,
+    InGroup,
     Live,
     Unsupported,
+    Encrypted,
+    PidMismatch,
+    Rejected,
+    Incompatible,
+    MissingType,
+    MissingGroup,
+}
+
+impl Status {
+    fn initializing(self) -> bool {
+        matches!(self, Self::Waiting | Self::Joined)
+    }
+
+    fn diagnostic(self) -> bool {
+        matches!(
+            self,
+            Self::PidMismatch
+                | Self::Rejected
+                | Self::Incompatible
+                | Self::MissingType
+                | Self::MissingGroup
+                | Self::Unsupported
+                | Self::Encrypted
+        )
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -75,6 +102,7 @@ fn is_hunt(create: &Fields<'_>) -> bool {
                     | "hunt"
                     | "huntshowdown"
                     | "huntshowdown1896"
+                    | "hunt1896"
                     | "hunt: showdown 1896"
                     | "hunt showdown 1896"
                     | "hunt: showdown"
@@ -100,19 +128,23 @@ struct Client {
 struct Output {
     frames: Vec<Msg>,
     event: Option<Event>,
+    issue: Option<Status>,
 }
 
 impl Client {
     fn handle(&mut self, bytes: &[u8]) -> Result<Output> {
         let bus = Fields::parse(bytes)?;
         if bus.get(22).is_some() || bus.get(200).is_some() {
-            return Err(InvalidData.into());
+            return Err(std::io::ErrorKind::Unsupported.into());
         }
         let mut out = Output::default();
         let join = bus.num(5) == Some(1);
         let request = if join {
             self.system = bus.text(2)?.to_owned();
             self.module = bus.text(3)?.to_owned();
+            if self.status == Status::Waiting {
+                self.status = Status::Joined;
+            }
             None
         } else {
             let Some(generic) = bus.get(20) else {
@@ -146,8 +178,11 @@ impl Client {
         if let Some(request) = request {
             let mut notice = None;
             let response = self
-                .request(&request, id, &mut out.event, &mut notice)
-                .unwrap_or_else(|_| Msg::default().num(1, 1).put(2, "INVALID_REQUEST"));
+                .request(&request, id, &mut out, &mut notice)
+                .unwrap_or_else(|_| {
+                    out.issue = Some(Status::Unsupported);
+                    Msg::default().num(1, 1).put(2, "INVALID_REQUEST")
+                });
             let mut send = |kind: u32, body: Msg| -> Result<()> {
                 let generic = Msg::default()
                     .num(1, kind.into())
@@ -172,12 +207,15 @@ impl Client {
         &mut self,
         req: &Fields<'_>,
         id: &str,
-        event: &mut Option<Event>,
+        out: &mut Output,
         notice: &mut Option<Msg>,
     ) -> Result<Msg> {
-        let fail = |error: &str| Ok(Msg::default().num(1, 1).put(2, error));
+        let mut fail = |issue, error: &str| {
+            out.issue = issue;
+            Ok(Msg::default().num(1, 1).put(2, error))
+        };
         if req.num(1) != Some(1) {
-            return fail("UNSUPPORTED_IPC_VERSION");
+            return fail(Some(Status::Incompatible), "UNSUPPORTED_IPC_VERSION");
         }
         let component = req.num(5).ok_or(InvalidData)?;
         let mut calls = (10..=25).filter_map(|n| req.get(n).map(|data| (n, data)));
@@ -185,22 +223,27 @@ impl Client {
         if calls.next().is_some() || req.num(2).is_none() {
             return Err(InvalidData.into());
         }
-        if self.status == Status::Waiting && !matches!(method, 10 | 19 | 21) {
-            return fail("SDK_INSTANCE_REQUIRED");
+        if self.status.initializing() && !matches!(method, 10 | 19 | 21) {
+            return fail(Some(Status::Rejected), "SDK_INSTANCE_REQUIRED");
         }
         let arg = Fields::parse(data)?;
         let ok = Msg::default().num(1, 0).put(2, "SUCCESS");
         match method {
             19 => {
                 // CreateSDKInstance
-                if arg.num(2) != Some(self.pid.into()) || !is_hunt(&arg) {
-                    return fail("HUNT_CLIENT_REQUIRED");
+                if arg.num(2) != Some(self.pid.into()) {
+                    return fail(Some(Status::PidMismatch), "CLIENT_PID_MISMATCH");
+                }
+                // Process and game names are optional in the SDK. The PID
+                // must still match the Windows pipe client in either case.
+                if !is_hunt(&arg) && !pipe::hunt_executable(self.pid) {
+                    return fail(Some(Status::Rejected), "HUNT_CLIENT_REQUIRED");
                 }
                 let mut scopes = arg.scopes(6)?;
                 if scopes.is_empty() {
                     scopes.extend(1..=7);
                 }
-                if self.status == Status::Waiting {
+                if self.status.initializing() {
                     self.status = Status::Connected;
                 }
                 // Compatibility version expected by the legacy client.
@@ -224,26 +267,28 @@ impl Client {
                     names.push(name.to_owned());
                 }
                 self.definitions = names;
-                self.status = if [KILL, DOWN].iter().all(|key| self.configured(key)) {
-                    Status::Ready
-                } else {
-                    Status::Partial
-                };
+                self.refresh_status();
                 Ok(ok)
             }
             11 => {
                 let group = arg.text(1)?;
                 if !self.groups.iter().any(|g| g == group) {
                     if self.groups.len() >= 128 {
-                        return fail("TOO_MANY_GROUPS");
+                        return fail(Some(Status::Unsupported), "TOO_MANY_GROUPS");
                     }
                     self.groups.push(group.to_owned());
+                    if self.status == Status::Ready {
+                        self.status = Status::InGroup;
+                    }
                 }
                 Ok(ok)
             }
             12 => {
                 let group = arg.text(1)?;
                 self.groups.retain(|g| g != group);
+                if self.groups.is_empty() && matches!(self.status, Status::Live | Status::InGroup) {
+                    self.refresh_status();
+                }
                 Ok(ok)
             }
             14 => {
@@ -254,12 +299,12 @@ impl Client {
                     return Ok(ok);
                 }
                 if !self.groups.iter().any(|g| g == group) {
-                    return fail("GROUP_NOT_FOUND");
+                    return fail(Some(Status::MissingGroup), "GROUP_NOT_FOUND");
                 }
                 if !self.configured(name) {
-                    return fail("HIGHLIGHT_NOT_CONFIGURED");
+                    return fail(Some(Status::MissingType), "HIGHLIGHT_NOT_CONFIGURED");
                 }
-                *event = Some(match name {
+                out.event = Some(match name {
                     KILL => Event::Kill,
                     DOWN => Event::Death,
                     _ => return Ok(ok),
@@ -268,7 +313,7 @@ impl Client {
                     self.seen.pop_front();
                 }
                 self.seen.push_back(id.to_owned());
-                if self.status == Status::Ready {
+                if self.status == Status::InGroup {
                     self.status = Status::Live;
                 }
                 Ok(ok)
@@ -282,6 +327,7 @@ impl Client {
                 Ok(ok.put(14, config))
             }
             10 => Ok(ok.put(10, Msg::default().put(1, "en-US"))),
+            17 => Ok(ok), // Acknowledge summary requests. There are no saved clips.
             21 => Ok(ok.put(12, Msg::default().num(1, 1))),
             22 => Ok(ok.put(13, Msg::default().num(1, 0))), // No clips in any group.
             20 => {
@@ -290,11 +336,21 @@ impl Client {
                 self.definitions.clear();
                 Ok(ok)
             }
-            _ => fail("NOT_SUPPORTED"),
+            _ => fail(None, "NOT_SUPPORTED"),
         }
     }
 
     fn configured(&self, name: &str) -> bool {
         self.definitions.iter().any(|def| def == name)
+    }
+
+    fn refresh_status(&mut self) {
+        self.status = if !self.configured(KILL) || !self.configured(DOWN) {
+            Status::Partial
+        } else if self.groups.is_empty() {
+            Status::Ready
+        } else {
+            Status::InGroup
+        };
     }
 }

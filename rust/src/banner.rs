@@ -1,4 +1,7 @@
-use crate::tracker::Snapshot;
+use crate::{
+    highlights::Status,
+    tracker::{Detection, Snapshot},
+};
 use std::{cmp::Ordering, time::Instant};
 use windows_sys::{
     Win32::{
@@ -51,6 +54,27 @@ impl Language {
             _ => "матчів",
         };
         format!("({n} {noun})")
+    }
+
+    fn stage(self, status: Status) -> &'static str {
+        match status {
+            Status::Waiting => self.text("Waiting for Hunt", "Очікування Hunt"),
+            Status::Joined => self.text("Joined", "Канал підключено"),
+            Status::Connected => self.text("Connected", "SDK підключено"),
+            Status::Ready => self.text("Ready", "Готово"),
+            Status::InGroup => self.text("In group", "Група активна"),
+            Status::Live => self.text("Live", "K/D надходять"),
+            Status::Busy => self.text("Busy", "Канал зайнято"),
+            Status::Unavailable => self.text("Unavailable", "Канал недоступний"),
+            Status::Partial => self.text("Incomplete setup", "Неповні дані"),
+            Status::Unsupported => self.text("Check SDK", "Перевірте SDK"),
+            Status::Rejected => self.text("Rejected", "Клієнта відхилено"),
+            Status::Incompatible => self.text("SDK version", "Версія SDK"),
+            Status::Encrypted => self.text("Encrypted", "Шифрування"),
+            Status::MissingGroup => self.text("No group", "Немає групи"),
+            Status::MissingType => self.text("Unknown event", "Невідома подія"),
+            Status::PidMismatch => self.text("PID mismatch", "Різні PID"),
+        }
     }
 }
 
@@ -168,16 +192,24 @@ impl Banner {
             (s.deaths, s.match_deaths, RED),
             (s.kills, s.match_kills, BLUE),
         ] {
-            if delta > 0 {
+            if !self.data.no_overlay && delta > 0 {
                 x = c.right(&change, &delta.to_string(), x, mid - c.px(9) / 2, color);
             }
             x = c.right(&value, &count.to_string(), x, mid, WHITE);
             if color == RED {
-                let divider = if s.match_kills == 0 { " / " } else { "/ " };
+                let divider = if self.data.no_overlay || s.match_kills == 0 {
+                    " / "
+                } else {
+                    "/ "
+                };
                 x = c.right(&value, divider, x, mid, WHITE);
             }
         }
-        let trend = s.trend();
+        let trend = if self.data.no_overlay {
+            Ordering::Equal
+        } else {
+            s.trend()
+        };
         let color = match trend {
             Ordering::Equal => WHITE,
             Ordering::Greater => BLUE,
@@ -208,6 +240,24 @@ impl Banner {
             x = c.right(&kd_font, &text, x, mid, color);
         }
 
+        if self.data.no_overlay {
+            // No match context in this mode. Give the counters priority over
+            // the connection label, including at high DPI and large totals.
+            let mut bounds = RECT {
+                left: margin,
+                top: 0,
+                right: x - c.px(8),
+                bottom: height,
+            };
+            c.clipped(&title, "K/D", bounds, WHITE);
+            bounds.left += c.measure(&title, "K/D").cx + c.px(12);
+            let status = match self.data.highlights {
+                Detection::Direct(status) => status,
+                _ => Status::Waiting,
+            };
+            c.clipped(&subtitle, Language::system().stage(status), bounds, BLUE);
+            return;
+        }
         let end = c.label(&title, "K/D", margin, mid - c.px(4), WHITE) + c.px(8);
         let mut matches = Language::system().matches(s.matches);
         if end + c.measure(&subtitle, &matches).cx > x - c.px(6) {
@@ -299,6 +349,26 @@ impl Canvas {
         let left = x - self.measure(font, text).cx;
         self.label(font, text, left, y, color);
         left
+    }
+
+    fn clipped(&self, font: &Font, text: &str, mut bounds: RECT, color: COLORREF) {
+        if bounds.right <= bounds.left {
+            return;
+        }
+        let chars: Vec<_> = text.encode_utf16().collect();
+        // SAFETY: the font and UTF-16 buffer live until the draw completes.
+        unsafe {
+            let old = SelectObject(self.dc, font.0);
+            SetTextColor(self.dc, color);
+            DrawTextW(
+                self.dc,
+                chars.as_ptr(),
+                chars.len() as i32,
+                &mut bounds,
+                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            SelectObject(self.dc, old);
+        }
     }
 
     fn arrow(&self, x: i32, y: i32, trend: Ordering, color: COLORREF) {

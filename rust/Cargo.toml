@@ -1,5 +1,6 @@
 [package]
 name = "hunt_stats"
+default-run = "hunt_stats"
 version = "3.0.0"
 edition = "2024"
 description = "Hunt: Stats"
@@ -21,6 +22,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Pipes",
