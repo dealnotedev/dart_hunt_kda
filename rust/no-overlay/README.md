@@ -1,6 +1,6 @@
 # Hunt Stats with NVIDIA Overlay switched off
 
-[Download the Windows x64 ZIP](https://github.com/dealnotedev/dart_hunt_kda/raw/refs/heads/feature/nvidia-passive-observer/rust/no-overlay/hunt_no_overlay-windows-x64.zip). Extract it and run **hunt_no_overlay.exe** before launching Hunt. You can use the included EXE without installing Rust or editing your Steam launch options.
+[Download the Windows x64 ZIP](https://github.com/dealnotedev/dart_hunt_kda/raw/refs/heads/feature/hunt-no-overlay/rust/no-overlay/hunt_no_overlay-windows-x64.zip). Extract it and run **hunt_no_overlay.exe** before launching Hunt. You can use the included EXE without installing Rust or editing your Steam launch options.
 
 This is an experimental **active receiver** for players who keep NVIDIA Overlay disabled and do not need NVIDIA Highlights clips. It opens a local endpoint for the game's Highlights SDK. It receives the requests directly and counts kills and downs in the banner. It does not use `Game.log`, record video, install a driver, change services or modify the game. There is no need to run `hunt_observer.exe` or connect OBS for this test.
 

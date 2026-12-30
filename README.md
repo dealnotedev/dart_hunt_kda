@@ -1,6 +1,6 @@
 ## Test Hunt Stats with NVIDIA Overlay off
 
-[Download Hunt No Overlay for Windows x64](https://github.com/dealnotedev/dart_hunt_kda/raw/refs/heads/feature/nvidia-passive-observer/rust/no-overlay/hunt_no_overlay-windows-x64.zip) · [Setup and troubleshooting](./rust/no-overlay/README.md)
+[Download Hunt No Overlay for Windows x64](https://github.com/dealnotedev/dart_hunt_kda/raw/refs/heads/feature/hunt-no-overlay/rust/no-overlay/hunt_no_overlay-windows-x64.zip) · [Setup and troubleshooting](./rust/no-overlay/README.md)
 
 Exit Hunt and the old observer. Extract the ZIP, run `hunt_no_overlay.exe`, wait for **Waiting for Hunt**, then launch the game normally. The banner counts session kills and downs directly from the game's Highlights requests. It uses no Game.log or extra Steam launch options. It needs a free local endpoint and a working game-side SDK transport. This mode does not record NVIDIA clips.
 

@@ -25,7 +25,7 @@ Drag the banner to move it and drag an edge to resize. Closing the window hides 
 
 ## Overlay off, session K/D without Game.log
 
-[Download the compact Windows x64 build](https://github.com/dealnotedev/dart_hunt_kda/raw/refs/heads/feature/nvidia-passive-observer/rust/no-overlay/hunt_no_overlay-windows-x64.zip) · [Test guide and status messages](no-overlay/README.md)
+[Download the compact Windows x64 build](https://github.com/dealnotedev/dart_hunt_kda/raw/refs/heads/feature/hunt-no-overlay/rust/no-overlay/hunt_no_overlay-windows-x64.zip) · [Test guide and status messages](no-overlay/README.md)
 
 Run `hunt_no_overlay.exe` before Hunt with NVIDIA Overlay switched off. The equivalent option on the regular executable is `hunt_stats.exe --no-overlay`. This active receiver skips discovery and all log reads. The banner shows the SDK connection stage, session K/D and totals. It has no per-match context. Both modes below remain available in the regular tracker. To build the compact standalone executable from `rust/`, run `cargo build --release --locked --no-default-features --bin hunt_no_overlay`.
 
